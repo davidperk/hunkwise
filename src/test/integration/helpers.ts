@@ -115,7 +115,21 @@ export async function deleteFileViaVSCode(uri: vscode.Uri): Promise<void> {
   if (!success) throw new Error(`Failed to delete ${uri.fsPath}`);
 }
 
+/** Default settings, as a fresh install has them (mirrors DEFAULT_SETTINGS in hunkwiseGit.ts). */
+function resetSettings(sm: any): void {
+  if (!sm) return;
+  sm.setIgnorePatterns(process.platform === 'darwin' ? ['.git', '.DS_Store'] : ['.git']);
+  sm.setRespectGitignore(true);
+  sm.setClearOnBranchSwitch(false);
+  sm.setQuoteRotationInterval(30);
+  sm.setUseDiffEditor(false);
+  sm.setShowInlineDecorations(true);
+}
+
 export function cleanWorkspace(): void {
+  // Settings live in memory too and are written back on the next enable: reset them so one
+  // suite's settings never leak into the next (they would, even with settings.json deleted)
+  resetSettings(getStateManager());
   const root = getWorkspaceRoot();
   for (const entry of fs.readdirSync(root)) {
     if (entry === '.vscode' || entry === '.gitkeep') continue;

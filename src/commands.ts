@@ -62,12 +62,13 @@ async function enableHunkwise(
   try {
     await Promise.all([
       new Promise(resolve => setTimeout(resolve, 750)),
-      (async () => {
+      // File events that arrive before the initial snapshot finishes wait for it (whenSettled)
+      stateManager.whileBusy(async () => {
         await stateManager.setEnabled(true);
         // Upstream appended ".vscode/hunkwise/" to the project's .gitignore here. The store now
         // lives outside the workspace, so the project is no longer modified.
         await stateManager.snapshotWorkspace((fp, isDir) => fileWatcher.shouldIgnore(fp, isDir));
-      })(),
+      }),
     ]);
   } finally {
     reviewPanel.setLoading(false);

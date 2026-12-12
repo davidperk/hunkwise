@@ -16,7 +16,7 @@ To run a single unit test file:
 tsc -p ./tsconfig.test.json && node --test out-test/test/diffEngine.test.js
 ```
 
-Unit tests use Node's built-in `node:test` runner. Integration tests use `@vscode/test-cli` with Mocha in a real VSCode extension host (config: `.vscode-test.mjs`, workspace: `src/test/integration/workspace/`).
+Unit tests use Node's built-in `node:test` runner. Integration tests use `@vscode/test-cli` with Mocha in a real VSCode extension host (config: `.vscode-test.mjs`, workspace: a fresh temp folder outside the repo, or `HUNKWISE_TEST_WORKSPACE`; `HUNKWISE_VSCODE_PATH` selects a local VS Code build).
 
 ## Architecture
 
@@ -67,4 +67,4 @@ hunkwise is a VSCode extension that provides per-hunk Accept/Discard controls fo
 
 ### Integration tests
 
-`tsconfig.integration.json` compiles to `out-integration/`. Tests run in a real VSCode instance via `.vscode-test.mjs` config with `--enable-proposed-api=molon.hunkwise`. Test workspace is at `src/test/integration/workspace/`. Each test `setup()` cleans the workspace and `teardown()` disables hunkwise.
+`tsconfig.integration.json` compiles to `out-integration/`. Tests run in a real VSCode instance via `.vscode-test.mjs` config with `--enable-proposed-api=molon.hunkwise`. The test workspace is a fresh temp folder outside the repository: inside it, the repo's `.gitignore` would apply as an ancestor rule. Suites run in alphabetical order. Each test `setup()` cleans the workspace and resets settings, and `teardown()` disables hunkwise.

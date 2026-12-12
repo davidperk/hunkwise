@@ -237,7 +237,11 @@ export class StateManager {
    * Rebuild in-memory state from git baselines, comparing with the current state.
    * Logs a diff report showing what changed.
    */
-  async rebuildState(shouldIgnore?: (filePath: string, isDirectory?: boolean) => boolean): Promise<void> {
+  rebuildState(shouldIgnore?: (filePath: string, isDirectory?: boolean) => boolean): Promise<void> {
+    return this.whileBusy(() => this.rebuildStateNow(shouldIgnore));
+  }
+
+  private async rebuildStateNow(shouldIgnore?: (filePath: string, isDirectory?: boolean) => boolean): Promise<void> {
     const g = this._git;
     if (!g || !this._enabled) {
       log('rebuildState: not enabled or no git, skip');
@@ -456,6 +460,26 @@ export class StateManager {
 
   // ── settings ──────────────────────────────────────────────────────────────
 
+  /**
+   * Settles once every in-progress bulk operation (initial snapshot on enable, ignore sync,
+   * rebuild) has finished. File-event handlers wait on this before classifying a file: during
+   * the initial snapshot an existing file has no baseline yet and would be mistaken for a new
+   * one (a later Discard would then move a real file to the Trash).
+   */
+  whenSettled(): Promise<void> {
+    return this.busy;
+  }
+
+  /** Run a bulk operation; whenSettled() waits for it. Errors still reach the caller. */
+  whileBusy<T>(fn: () => Promise<T>): Promise<T> {
+    const run = fn();
+    const prev = this.busy;
+    this.busy = Promise.all([prev, run.then(() => undefined, () => undefined)]).then(() => undefined);
+    return run;
+  }
+
+  private busy: Promise<void> = Promise.resolve();
+
   async setEnabled(value: boolean): Promise<void> {
     this._enabled = value;
     if (value) {
@@ -595,7 +619,11 @@ export class StateManager {
    * - Snapshots files newly allowed by current rules but not yet tracked.
    * Called after ignorePatterns / respectGitignore / .gitignore changes.
    */
-  async syncIgnoreState(shouldIgnore: (filePath: string, isDirectory?: boolean) => boolean): Promise<void> {
+  syncIgnoreState(shouldIgnore: (filePath: string, isDirectory?: boolean) => boolean): Promise<void> {
+    return this.whileBusy(() => this.syncIgnoreStateNow(shouldIgnore));
+  }
+
+  private async syncIgnoreStateNow(shouldIgnore: (filePath: string, isDirectory?: boolean) => boolean): Promise<void> {
     const g = this._git;
     if (!g || !this.workspaceRoot) return;
 

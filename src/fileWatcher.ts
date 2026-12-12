@@ -307,6 +307,9 @@ export class FileWatcher {
     if (!this.stateManager.enabled) return;
     if (this.shouldIgnore(filePath)) return;
     if (this.selfEditFiles.has(filePath)) return;
+    // Wait out an in-progress enable/sync: until its snapshot lands, an existing file looks new
+    await this.stateManager.whenSettled();
+    if (this._suppressed || !this.stateManager.enabled) return;
 
     const fileState = this.stateManager.getFile(filePath);
     log(`onDiskCreate(${basename}): fileState=${fileState ? `{status:${fileState.status}, baseline.len:${fileState.baseline?.length ?? 'null'}}` : 'undefined'}`);
@@ -368,6 +371,9 @@ export class FileWatcher {
     const basename = path.basename(filePath);
     if (this.shouldIgnore(filePath)) return;
     if (this.selfEditFiles.has(filePath)) return;
+    // Wait out an in-progress enable/sync: until its snapshot lands, an existing file looks new
+    await this.stateManager.whenSettled();
+    if (this._suppressed || !this.stateManager.enabled) return;
 
     const fileState = this.stateManager.getFile(filePath);
     const git = this.stateManager.git;
@@ -458,6 +464,9 @@ export class FileWatcher {
 
     if (this.shouldIgnore(filePath)) return;
     if (this.selfEditFiles.has(filePath)) return;
+    // Wait out an in-progress enable/sync: until its snapshot lands, an existing file looks new
+    await this.stateManager.whenSettled();
+    if (this._suppressed || !this.stateManager.enabled) return;
 
     // Binary, oversized, symlinked and unreadable files are not tracked. If a file that has a
     // baseline turns into one, warn rather than letting the change pass unseen.
