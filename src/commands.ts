@@ -420,6 +420,25 @@ export async function discardHunk(
     return;
   }
 
+  if (fileState.baseline === null) {
+    // A new file is a single hunk covering all of it. Move the file to the Trash intact rather
+    // than emptying it first, so a file wrongly treated as new can still be recovered (audit M-3).
+    log(`discardHunk(${basename}): new file, moving to Trash intact`);
+    fileWatcher.markSelfEdit(filePath);
+    try {
+      if (fs.existsSync(filePath)) await moveToTrash(filePath);
+    } catch (err) {
+      log(`discardHunk(${basename}): move to Trash failed: ${err}`);
+      void vscode.window.showErrorMessage(`hunkwise: could not move ${basename} to the Trash; the file was kept.`);
+      return;
+    } finally {
+      fileWatcher.clearSelfEdit(filePath);
+    }
+    stateManager.removeFile(filePath);
+    onStateChanged();
+    return;
+  }
+
   const originalNewStart = hunk.newStart;
 
   const baselineStr = fileState.baseline ?? '';
