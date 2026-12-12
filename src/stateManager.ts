@@ -440,7 +440,9 @@ export class StateManager {
       if (this._git) {
         const g = this._git;
         const baseline = newBaseline;
-        this.gitQueue = this.gitQueue.then(() => g.snapshot(filePath, baseline)).catch(err => {
+        this.gitQueue = this.gitQueue.then(() => g.snapshot(filePath, baseline)).then(() => {
+          log(`baseline stored: ${path.basename(filePath)}`);
+        }).catch(err => {
           log(`git queue error (exitReviewing rollback): ${err}`);
           this.lastErrorShown = Date.now(); // the specific message below replaces the generic one
           // Restore reviewing state so the user can retry rather than silently getting a stale baseline

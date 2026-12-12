@@ -185,6 +185,22 @@ suite('hunkwise file watcher integration', function () {
     }
   });
 
+  test('a new symlinked directory is not walked into', async function () {
+    if (process.platform === 'win32') this.skip();
+    const root = getWorkspaceRoot();
+    await enableHunkwise();
+    const outside = fs.mkdtempSync(path.join(require('os').tmpdir(), 'hw-outside-'));
+    try {
+      fs.writeFileSync(path.join(outside, 'secret.txt'), 'outside\n');
+      fs.symlinkSync(outside, path.join(root, 'linked-dir'));
+      await sleep(2000);
+      const sm = getStateManager();
+      assert.strictEqual(sm.getFile(path.join(root, 'linked-dir', 'secret.txt')), undefined, 'files behind a symlinked directory must not be reviewed');
+    } finally {
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
   test('refresh preserves externally created new files (null baseline)', async () => {
     const root = getWorkspaceRoot();
     await enableHunkwise();

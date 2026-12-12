@@ -27,7 +27,8 @@ export default defineConfig({
   launchArgs: [
     '--enable-proposed-api=molon.hunkwise',
     '--disable-extensions',
-    // Keep VS Code's built-in git integration out of the run: it would launch git on its own
+    // Meant to keep VS Code's built-in git integration out of the run. VS Code 1.150 still activates
+    // vscode.git through its API, so its own git calls (rev-parse, --version) do appear in traces.
     '--disable-extension', 'vscode.git',
     '--disable-extension', 'vscode.git-base',
     '--disable-extension', 'vscode.github',

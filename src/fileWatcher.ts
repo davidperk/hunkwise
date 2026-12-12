@@ -98,9 +98,11 @@ export class FileWatcher {
     this.disposables.push(gitignoreWatcher);
 
     const watcher = vscode.workspace.createFileSystemWatcher('**/*');
-    watcher.onDidChange(uri => this.onDiskChange(uri));
-    watcher.onDidDelete(uri => this.onDiskDelete(uri));
-    watcher.onDidCreate(uri => this.onDiskCreate(uri));
+    // Events for one file are handled one at a time: watchers often deliver the same event twice,
+    // and two handlers racing on one file could undo an Accept that landed between them.
+    watcher.onDidChange(uri => void this.serial(uri, () => this.onDiskChange(uri)));
+    watcher.onDidDelete(uri => void this.serial(uri, () => this.onDiskDelete(uri)));
+    watcher.onDidCreate(uri => void this.serial(uri, () => this.onDiskCreate(uri)));
     this.disposables.push(watcher);
 
     // onWillDeleteFiles fires for user-initiated deletes (explorer, applyEdit),
@@ -300,6 +302,18 @@ export class FileWatcher {
     return false;
   }
 
+  private eventChains = new Map<string, Promise<void>>();
+
+  /** Run fn after any earlier event handler for the same path has finished. */
+  private serial(uri: vscode.Uri, fn: () => Promise<void>): Promise<void> {
+    const key = normalizePath(uri.fsPath);
+    const prev = this.eventChains.get(key) ?? Promise.resolve();
+    const next = prev.then(fn).catch(err => log(`watcher: handler failed for ${path.basename(key)}: ${err}`));
+    this.eventChains.set(key, next);
+    void next.then(() => { if (this.eventChains.get(key) === next) this.eventChains.delete(key); });
+    return next;
+  }
+
   private async onDiskCreate(uri: vscode.Uri): Promise<void> {
     const filePath = normalizePath(uri.fsPath);
     const basename = path.basename(filePath);
@@ -307,6 +321,24 @@ export class FileWatcher {
     if (!this.stateManager.enabled) return;
     if (this.shouldIgnore(filePath)) return;
     if (this.selfEditFiles.has(filePath)) return;
+
+    // A new directory: some watchers (notably on Linux) never report files created inside it right
+    // after it, so they would escape review. Walk it ourselves. lstat never follows a symlinked
+    // directory; a symlink falls through and is reported as unreviewable below.
+    let st: fs.Stats | undefined;
+    try { st = await fs.promises.lstat(filePath); } catch { /* gone again: handled below */ }
+    if (st?.isDirectory()) {
+      if (this.shouldIgnore(filePath, true)) return;
+      let entries: fs.Dirent[] = [];
+      try { entries = await fs.promises.readdir(filePath, { withFileTypes: true }); } catch { return; }
+      log(`onDiskCreate(${basename}): new directory, checking ${entries.length} entr${entries.length === 1 ? 'y' : 'ies'}`);
+      await Promise.all(entries.map(e => {
+        const child = vscode.Uri.file(path.join(filePath, e.name));
+        return this.serial(child, () => this.onDiskCreate(child));
+      }));
+      return;
+    }
+
     // Wait out an in-progress enable/sync: until its snapshot lands, an existing file looks new
     await this.stateManager.whenSettled();
     if (this._suppressed || !this.stateManager.enabled) return;

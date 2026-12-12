@@ -30,6 +30,12 @@ const DEFAULT_SETTINGS: Settings = {
 const MAX_BUFFER = 64 * 1024 * 1024;
 
 /**
+ * Upper bound for one git call. A git process that hangs (e.g. on a stuck filesystem) would
+ * otherwise stall the serialized write queue without any error; now it is killed and reported.
+ */
+const GIT_TIMEOUT_MS = 120_000;
+
+/**
  * Config overrides passed with `-c` on every git invocation. Command-line config beats every
  * config file, so neither the user's global/system config nor a tampered repo-local config can
  * enable hooks, fsmonitor, filters, signing, auto-gc or network transports.
@@ -113,6 +119,7 @@ export class HunkwiseGit {
         cwd: this.emptyWorkTree,
         env: this.env,
         maxBuffer: MAX_BUFFER,
+        timeout: GIT_TIMEOUT_MS,
       });
       return stdout;
     };
@@ -145,7 +152,7 @@ export class HunkwiseGit {
       const child = execFile(
         'git',
         [...HARDENING_ARGS, 'hash-object', '-w', '--no-filters', '--stdin'],
-        { cwd: this.emptyWorkTree, env: this.env },
+        { cwd: this.emptyWorkTree, env: this.env, timeout: GIT_TIMEOUT_MS },
         (err, stdout) => (err ? reject(err) : resolve(stdout.trim()))
       );
       child.stdin!.end(content, 'utf-8');
