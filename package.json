@@ -1,8 +1,8 @@
 {
   "name": "hunkwise",
   "publisher": "molon",
-  "displayName": "hunkwise",
-  "description": "Per-hunk Accept/Discard for any file change",
+  "displayName": "hunkwise (hardened)",
+  "description": "Per-hunk Accept/Discard for any file change. Security-hardened fork of hunkwise 0.0.29.",
   "version": "0.0.29",
   "license": "MIT",
   "repository": {
@@ -22,6 +22,13 @@
   "activationEvents": [
     "onStartupFinished"
   ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "hunkwise copies workspace files into its baseline store and can write and delete files on Accept/Discard, so it stays off in Restricted Mode."
+    },
+    "virtualWorkspaces": false
+  },
   "main": "./out/extension.js",
   "contributes": {
     "commands": [
@@ -42,6 +49,10 @@
         "command": "hunkwise.refresh",
         "title": "hunkwise: Refresh State",
         "icon": "$(refresh)"
+      },
+      {
+        "command": "hunkwise.purgeStoredBaselines",
+        "title": "hunkwise: Delete Stored Baselines (All Workspaces)"
       }
     ],
     "menus": {

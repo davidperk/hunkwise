@@ -5,6 +5,7 @@ import { FileState } from './types';
 import { HunkwiseGit } from './hunkwiseGit';
 import { log } from './log';
 import { normalizePath } from './pathNormalize';
+import { isTrackableFile, readTrackable } from './trackable';
 
 const DEFAULT_IGNORE_PATTERNS = process.platform === 'darwin' ? ['.git', '.DS_Store'] : ['.git'];
 
@@ -19,8 +20,11 @@ function logFileList(files: string[], rootPath: string | undefined): string {
 export class StateManager {
   // In-memory cache — rebuilt from git on load(), updated synchronously on mutations
   private state: Map<string, FileState> = new Map();
+  /** Private per-workspace storage (context.storageUri) — never inside the workspace. */
   private hunkwiseDir: string | undefined;
   private workspaceRoot: string | undefined;
+  private pruneTimer: NodeJS.Timeout | undefined;
+  private lastErrorShown = 0;
   private _enabled: boolean = false;
   private _ignorePatterns: string[] = [...DEFAULT_IGNORE_PATTERNS];
   private _respectGitignore: boolean = true;
@@ -38,12 +42,40 @@ export class StateManager {
   // Set by the extension to trigger UI refresh after unexpected state restoration.
   onRollback: (() => void) | undefined;
 
-  constructor() {
+  constructor(storageDir: string | undefined) {
     const workspaceFolders = vscode.workspace.workspaceFolders;
-    if (workspaceFolders && workspaceFolders.length > 0) {
+    if (workspaceFolders && workspaceFolders.length > 0 && storageDir) {
       this.workspaceRoot = workspaceFolders[0].uri.fsPath;
-      this.hunkwiseDir = path.join(this.workspaceRoot, '.vscode', 'hunkwise');
+      this.hunkwiseDir = storageDir;
     }
+  }
+
+  /**
+   * Log a git failure and tell the user (at most once a minute). Upstream swallowed these, which
+   * left review coverage silently incomplete (audit L-5).
+   */
+  private reportGitError(what: string, err: unknown): void {
+    log(`git error (${what}): ${err}`);
+    const now = Date.now();
+    if (now - this.lastErrorShown < 60_000) return;
+    this.lastErrorShown = now;
+    void vscode.window.showErrorMessage(
+      `hunkwise: failed to update stored baselines (${what}). Review state may be incomplete — see Output › Hunkwise.`
+    );
+  }
+
+  /**
+   * Queue a prune of unreferenced objects so superseded or removed baselines do not stay
+   * recoverable from the store (audit M-1). Debounced, and always run inside gitQueue.
+   */
+  private schedulePrune(): void {
+    if (this.pruneTimer || !this._git) return;
+    this.pruneTimer = setTimeout(() => {
+      this.pruneTimer = undefined;
+      const g = this._git;
+      if (!g) return;
+      this.gitQueue = this.gitQueue.then(() => g.prune()).catch(err => this.reportGitError('prune', err));
+    }, 2000);
   }
 
   // ── accessors ─────────────────────────────────────────────────────────────
@@ -56,6 +88,10 @@ export class StateManager {
   get useDiffEditor(): boolean { return this._useDiffEditor; }
   get showInlineDecorations(): boolean { return this._showInlineDecorations; }
   get dir(): string | undefined { return this.hunkwiseDir; }
+  /** Location of the upstream (<= 0.0.29) in-workspace store; ignored and never read. */
+  get legacyWorkspaceDir(): string | undefined {
+    return this.workspaceRoot ? path.join(this.workspaceRoot, '.vscode', 'hunkwise') : undefined;
+  }
   get git(): HunkwiseGit | undefined { return this._git; }
 
   /**
@@ -84,14 +120,9 @@ export class StateManager {
           const nested = await collect(full);
           if (nested.length) results.push(...nested);
         } else if (entry.isFile() && !trackedSet.has(full)) {
-          try {
-            await fs.promises.access(full, fs.constants.R_OK);
-            results.push(full);
-          } catch {
-            // Skip unreadable files (e.g. permission errors) to avoid
-            // downstream failures when reading content as UTF-8
-            continue;
-          }
+          // Skip unreadable, binary and oversized files: they are never tracked, so they must
+          // not be reported (and offered for deletion) as new files either.
+          if (await isTrackableFile(full)) results.push(full);
         }
       }
       return results;
@@ -118,7 +149,8 @@ export class StateManager {
     const g = this.ensureGit();
     if (!g) return;
 
-    // enabled state is determined by whether the hunkwise git dir exists on disk
+    // Enabled state: the store exists in this workspace's private extension storage. A
+    // .vscode/hunkwise directory inside the workspace (upstream layout) is never consulted.
     const gitDir = path.join(this.hunkwiseDir!, 'git');
     if (!fs.existsSync(gitDir)) return;
 
@@ -131,9 +163,17 @@ export class StateManager {
     this._useDiffEditor = settings.useDiffEditor;
     this._showInlineDecorations = settings.showInlineDecorations;
 
-    // Initialize git (idempotent) then restore in-memory state from HEAD
+    // Initialize git (idempotent) then restore in-memory state from the index
     await g.initGit();
-    const tracked = await g.listTrackedFiles();
+    let tracked: string[];
+    try {
+      tracked = await g.listTrackedFiles();
+    } catch (err) {
+      // Never treat an unreadable store as "nothing tracked": that would mark every file in the
+      // workspace as new, one Discard click away from deletion (audit M-2/M-3).
+      this.reportGitError('reading baselines', err);
+      return;
+    }
     const ignored: string[] = [];
     const skippedNoBaseline: string[] = [];
     const reviewing: string[] = [];
@@ -178,7 +218,8 @@ export class StateManager {
     // Clean up stale ignored entries from the git repo
     if (ignored.length > 0) {
       log(`load: removing ${ignored.length} ignored file(s) from git: ${logFileList(ignored, this.workspaceRoot)}`);
-      this.gitQueue = this.gitQueue.then(() => g.removeFileBatch(ignored)).catch(err => { log(`git queue error: ${err}`); });
+      this.gitQueue = this.gitQueue.then(() => g.removeFileBatch(ignored)).catch(err => this.reportGitError('removing ignored files', err));
+      this.schedulePrune();
     }
 
     // Detect files on disk not tracked in git — these are externally created new files
@@ -214,10 +255,11 @@ export class StateManager {
       oldState.set(fp, { ...fs });
     }
 
-    // Rebuild: clear and reload from git (same logic as load, but parallelized)
-    this.state.clear();
+    // Rebuild: reload from git (same logic as load, but parallelized). List first so a read
+    // failure leaves the current state untouched.
     await g.initGit();
     const tracked = await g.listTrackedFiles();
+    this.state.clear();
     const filtered = tracked.filter(fp => !shouldIgnore?.(fp));
     await Promise.all(filtered.map(async filePath => {
       const baseline = await g.getBaseline(filePath);
@@ -291,13 +333,14 @@ export class StateManager {
       const g = this._git;
       const baseline = state.baseline;
       this.gitQueue = this.gitQueue.then(() => g.snapshot(filePath, baseline)).catch(err => {
-        log(`git queue error (setFile rollback): ${err}`);
+        this.reportGitError('saving baseline', err);
         // Only rollback if this exact state object is still current (no newer operation has updated it)
         if (this.state.get(filePath) === state) {
           if (oldState) { this.state.set(filePath, oldState); } else { this.state.delete(filePath); }
           this.onRollback?.();
         }
       });
+      this.schedulePrune();
     }
   }
 
@@ -311,13 +354,14 @@ export class StateManager {
     if (this._git && !(oldState !== undefined && oldState.baseline === null)) {
       const g = this._git;
       this.gitQueue = this.gitQueue.then(() => g.removeFile(filePath)).catch(err => {
-        log(`git queue error (removeFile rollback): ${err}`);
+        this.reportGitError('removing baseline', err);
         // Only rollback if no newer operation has re-added the entry
         if (!this.state.has(filePath) && oldState) {
           this.state.set(filePath, { ...oldState });
           this.onRollback?.();
         }
       });
+      this.schedulePrune();
     }
   }
 
@@ -353,7 +397,7 @@ export class StateManager {
       this.gitQueue = this.gitQueue.then(() => g.renameFile(oldFilePath, newFilePath)).catch(err => {
         // Do not rollback in-memory path mapping: the file has already been renamed on disk,
         // so reverting to oldFilePath would desync state/UI from the filesystem.
-        log(`git queue error (renameFile): ${err}`);
+        this.reportGitError('renaming baseline', err);
       });
     }
   }
@@ -365,7 +409,8 @@ export class StateManager {
   snapshotFile(filePath: string, content: string): void {
     if (this._git) {
       const g = this._git;
-      this.gitQueue = this.gitQueue.then(() => g.snapshot(filePath, content)).catch(err => { log(`git queue error: ${err}`); });
+      this.gitQueue = this.gitQueue.then(() => g.snapshot(filePath, content)).catch(err => this.reportGitError('saving baseline', err));
+      this.schedulePrune();
     }
   }
 
@@ -393,6 +438,7 @@ export class StateManager {
         const baseline = newBaseline;
         this.gitQueue = this.gitQueue.then(() => g.snapshot(filePath, baseline)).catch(err => {
           log(`git queue error (exitReviewing rollback): ${err}`);
+          this.lastErrorShown = Date.now(); // the specific message below replaces the generic one
           // Restore reviewing state so the user can retry rather than silently getting a stale baseline
           if (!this.state.has(filePath) && oldState) {
             this.state.set(filePath, { ...oldState });
@@ -402,6 +448,7 @@ export class StateManager {
             );
           }
         });
+        this.schedulePrune();
       }
     }
   }
@@ -423,9 +470,13 @@ export class StateManager {
       this._useDiffEditor = merged.useDiffEditor;
       this._showInlineDecorations = merged.showInlineDecorations;
     } else {
+      if (this.pruneTimer) { clearTimeout(this.pruneTimer); this.pruneTimer = undefined; }
       this.state.clear();
+      // Let queued writes finish before deleting the store underneath them
+      await this.gitQueue;
       this._git?.destroyGit();
       this._git = undefined;
+      this.gitQueue = Promise.resolve();
     }
   }
 
@@ -462,15 +513,14 @@ export class StateManager {
     const filePaths = await collect(this.workspaceRoot);
     const batch: { filePath: string; content: string }[] = [];
     await Promise.all(filePaths.map(async filePath => {
-      try {
-        const content = await fs.promises.readFile(filePath, 'utf-8');
-        batch.push({ filePath, content });
-      } catch {
-        // Skip binary or unreadable files
-      }
+      // Skips binary, oversized, symlinked and unreadable files
+      const content = await readTrackable(filePath);
+      if (content !== undefined) batch.push({ filePath, content });
     }));
     if (batch.length > 0) {
-      await g.snapshotBatch(batch);
+      // Through the queue, like every other write (upstream wrote outside it, racing other ops)
+      this.gitQueue = this.gitQueue.then(() => g.snapshotBatch(batch)).catch(err => this.reportGitError('initial snapshot', err));
+      await this.gitQueue;
     }
   }
 
@@ -591,7 +641,8 @@ export class StateManager {
       this.state.delete(fp);
     }
     if (toRemove.length > 0) {
-      this.gitQueue = this.gitQueue.then(() => g.removeFileBatch(toRemove)).catch(err => { log(`git queue error: ${err}`); });
+      this.gitQueue = this.gitQueue.then(() => g.removeFileBatch(toRemove)).catch(err => this.reportGitError('removing ignored files', err));
+      this.schedulePrune();
     }
 
     // Add newly allowed files not yet tracked (check both git HEAD and in-memory state
@@ -614,13 +665,11 @@ export class StateManager {
     if (toAdd.length > 0) {
       const batch: { filePath: string; content: string }[] = [];
       await Promise.all(toAdd.map(async fp => {
-        try {
-          const content = await fs.promises.readFile(fp, 'utf-8');
-          batch.push({ filePath: fp, content });
-        } catch { /* skip unreadable */ }
+        const content = await readTrackable(fp);
+        if (content !== undefined) batch.push({ filePath: fp, content });
       }));
       if (batch.length > 0) {
-        this.gitQueue = this.gitQueue.then(() => g.snapshotBatch(batch)).catch(err => { log(`git queue error: ${err}`); });
+        this.gitQueue = this.gitQueue.then(() => g.snapshotBatch(batch)).catch(err => this.reportGitError('adding baselines', err));
       }
     }
 
@@ -629,23 +678,26 @@ export class StateManager {
   }
 
   /**
-   * Called on branch switch when clearOnBranchSwitch is enabled.
-   * Clears all reviewing state, re-snapshots every tracked file to the current
-   * disk content, and removes baselines for files that no longer exist.
-   * This must be called while FileWatcher events are suppressed so that
-   * git-checkout-induced file changes don't race with the clear.
+   * Adopt the files on disk as baselines.
+   *
+   * - keepPending = true (automatic, on branch switch): files already under review keep their
+   *   baselines and stay under review, so the checkout itself does not show up as hunks but
+   *   unreviewed agent edits are not silently accepted. Upstream always cleared them (audit M-4).
+   * - keepPending = false (the explicit hunkwise.clearHunks command): every pending review is
+   *   accepted.
+   *
+   * Must be called while FileWatcher events are suppressed so checkout-induced events don't race.
    */
-  async clearHunksOnBranchSwitch(shouldIgnore?: (filePath: string, isDirectory?: boolean) => boolean): Promise<void> {
+  async clearHunksOnBranchSwitch(
+    shouldIgnore?: (filePath: string, isDirectory?: boolean) => boolean,
+    keepPending = false
+  ): Promise<void> {
     const g = this._git;
     if (!g || !this.workspaceRoot) return;
 
-    const reviewingCount = Array.from(this.state.values()).filter(s => s.status === 'reviewing').length;
-    log(`clearHunksOnBranchSwitch: clearing ${reviewingCount} reviewing file(s), re-syncing all baselines`);
+    const pending = new Set(keepPending ? this.state.keys() : []);
+    log(`clearHunksOnBranchSwitch: re-baselining files; keeping ${pending.size} pending review(s)`);
 
-    // Clear all in-memory state — fresh start
-    this.state.clear();
-
-    // Collect all current workspace files (respecting ignore rules)
     const collect = async (dir: string): Promise<string[]> => {
       let results: string[] = [];
       let entries: fs.Dirent[];
@@ -671,26 +723,27 @@ export class StateManager {
       collect(this.workspaceRoot),
       g.listTrackedFiles(),
     ]);
+    // Clear only once the store has been read, so a read failure leaves state intact
+    if (!keepPending) this.state.clear();
 
-    // Snapshot all disk files as new baselines
+    // Re-baseline every file that is not under review
     const diskSet = new Set(diskFiles);
     const batch: { filePath: string; content: string }[] = [];
-    await Promise.all(diskFiles.map(async fp => {
-      try {
-        const content = await fs.promises.readFile(fp, 'utf-8');
-        batch.push({ filePath: fp, content });
-      } catch { /* skip unreadable */ }
+    await Promise.all(diskFiles.filter(fp => !pending.has(fp)).map(async fp => {
+      const content = await readTrackable(fp);
+      if (content !== undefined) batch.push({ filePath: fp, content });
     }));
 
-    // Remove baselines for files that no longer exist on disk
-    const toRemove = trackedFiles.filter(fp => !diskSet.has(fp));
+    // Drop baselines for files that no longer exist, unless they are under review
+    const toRemove = trackedFiles.filter(fp => !diskSet.has(fp) && !pending.has(fp));
 
     if (toRemove.length > 0) {
-      this.gitQueue = this.gitQueue.then(() => g.removeFileBatch(toRemove)).catch(err => { log(`git queue error: ${err}`); });
+      this.gitQueue = this.gitQueue.then(() => g.removeFileBatch(toRemove)).catch(err => this.reportGitError('branch switch', err));
     }
     if (batch.length > 0) {
-      this.gitQueue = this.gitQueue.then(() => g.snapshotBatch(batch)).catch(err => { log(`git queue error: ${err}`); });
+      this.gitQueue = this.gitQueue.then(() => g.snapshotBatch(batch)).catch(err => this.reportGitError('branch switch', err));
     }
+    this.schedulePrune();
 
     // Wait for all git ops to complete before returning
     await this.gitQueue;
@@ -700,6 +753,7 @@ export class StateManager {
    * Reset extension to disabled state (called when hunkwiseDir is deleted externally).
    */
   resetToDisabled(): void {
+    if (this.pruneTimer) { clearTimeout(this.pruneTimer); this.pruneTimer = undefined; }
     this._enabled = false;
     this._ignorePatterns = [...DEFAULT_IGNORE_PATTERNS];
     this._useDiffEditor = false;

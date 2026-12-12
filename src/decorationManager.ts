@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { StateManager } from './stateManager';
 import { computeHunks, hunkId } from './diffEngine';
 import { log } from './log';
+import { buildActionsHtml, buildDeletedHtml } from './insetHtml';
 
 // ── Added lines ──────────────────────────────────────────────────────────────
 const addedLineDecoration = vscode.window.createTextEditorDecorationType({
@@ -9,84 +10,9 @@ const addedLineDecoration = vscode.window.createTextEditorDecorationType({
   isWholeLine: true,
 });
 
-// ── HTML helpers ─────────────────────────────────────────────────────────────
-function escapeHtml(s: string): string {
-  return s
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
+// HTML builders live in insetHtml.ts (pure, unit-tested).
 
-// ── Deleted-lines inset ───────────────────────────────────────────────────────
-function buildDeletedHtml(lines: string[], tabSize: number): string {
-  const rows = lines.map(l => `<div class="line">${escapeHtml(l)}</div>`).join('');
-  return `<!DOCTYPE html><html style="background:var(--vscode-diffEditor-removedLineBackground,rgba(255,0,0,0.1))"><head>
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';">
-<style>
-* { box-sizing: border-box; margin: 0; padding: 0; }
-html, body { height: 100%; overflow: hidden; }
-body {
-  background: var(--vscode-diffEditor-removedLineBackground, rgba(255,0,0,0.1));
-  color: var(--vscode-editor-foreground);
-  font-family: var(--vscode-editor-font-family, monospace);
-  font-size: var(--vscode-editor-font-size, 13px);
-  line-height: var(--vscode-editor-line-height, 1.5);
-}
-.line { white-space: pre; overflow: hidden; text-overflow: ellipsis; tab-size: ${tabSize}; }
-</style>
-</head><body>${rows}</body></html>`;
-}
-
-// ── Action-bar inset ──────────────────────────────────────────────────────────
-function buildActionsHtml(filePath: string, hunkId: string): string {
-  return `<!DOCTYPE html><html><head>
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';">
-<style>
-* { box-sizing: border-box; margin: 0; padding: 0; }
-html, body { height: 100%; overflow: visible; }
-body { background: transparent; position: relative; }
-.bar {
-  position: absolute;
-  top: 3px; left: 4px;
-  display: flex; align-items: center; gap: 4px;
-}
-button {
-  background: var(--vscode-button-secondaryBackground, #3a3d41);
-  color: var(--vscode-button-secondaryForeground, #cccccc);
-  border: 1px solid var(--vscode-button-border, rgba(128,128,128,0.4));
-  border-radius: 2px;
-  padding: 0 6px; font-size: 10px;
-  font-family: var(--vscode-font-family, sans-serif);
-  cursor: pointer; height: 20px; line-height: 1;
-  display: inline-flex; align-items: center; white-space: nowrap;
-}
-button:hover { background: var(--vscode-button-secondaryHoverBackground, #45494e); }
-.btn-accept {
-  background: #2a7d3a;
-  color: #d4f0da;
-  border-color: rgba(63,185,80,0.3);
-}
-.btn-accept:hover { background: #256b31; }
-.btn-discard {
-  background: rgba(248,81,73,0.08);
-  color: #c97d7a;
-  border-color: rgba(248,81,73,0.25);
-}
-.btn-discard:hover { background: rgba(248,81,73,0.15); }
-</style>
-</head><body>
-<div class="bar">
-<button class="btn-accept" onclick="accept()">✓ Accept</button>
-<button class="btn-discard" onclick="discard()">↺ Discard</button>
-</div>
-<script>
-const vscode = acquireVsCodeApi();
-function accept() { vscode.postMessage({ command: 'accept', filePath: ${JSON.stringify(filePath)}, hunkId: ${JSON.stringify(hunkId)} }); }
-function discard() { vscode.postMessage({ command: 'discard', filePath: ${JSON.stringify(filePath)}, hunkId: ${JSON.stringify(hunkId)} }); }
-</script>
-</body></html>`;
-}
+type InsetKind = 'deleted' | 'action';
 
 interface HunkInset {
   inset: vscode.WebviewEditorInset;
@@ -95,10 +21,15 @@ interface HunkInset {
   // Cache key: used to detect whether this inset can be reused
   cacheKey: string;
   disposed: boolean;
+  html: string;
+  // Host-side binding of an action inset to its hunk. Messages from the webview carry only the
+  // button pressed; the file and hunk always come from here, never from the webview (audit M-5).
+  filePath: string;
+  hunkId: string;
 }
 
-function insetCacheKey(afterLine: number, height: number): string {
-  return `${afterLine}:${height}`;
+function insetCacheKey(kind: InsetKind, afterLine: number, height: number): string {
+  return `${kind}:${afterLine}:${height}`;
 }
 
 export class DecorationManager {
@@ -168,9 +99,11 @@ export class DecorationManager {
 
     // Build the desired inset specs first
     interface InsetSpec {
+      kind: InsetKind;
       afterLine: number;
       height: number;
       html: string;
+      hunkId: string;
     }
     const specs: InsetSpec[] = [];
 
@@ -232,15 +165,19 @@ export class DecorationManager {
 
       if (hasDeletion) {
         specs.push({
+          kind: 'deleted',
           afterLine: Math.max(-1, deletedAfterLine),
           height: hunk.removedContent.length,
           html: buildDeletedHtml(hunk.removedContent, tabSize),
+          hunkId: id,
         });
       }
       specs.push({
+        kind: 'action',
         afterLine: actionAfterLine,
         height: 2,
-        html: buildActionsHtml(filePath, id),
+        html: buildActionsHtml(),
+        hunkId: id,
       });
     }
 
@@ -250,16 +187,22 @@ export class DecorationManager {
 
     for (let i = 0; i < specs.length; i++) {
       const spec = specs[i];
-      const key = insetCacheKey(spec.afterLine, spec.height);
+      const key = insetCacheKey(spec.kind, spec.afterLine, spec.height);
       const prev = existing[i];
       if (prev && prev.cacheKey === key && !prev.disposed) {
-        // Same position/height and still alive — reuse, just update html
-        prev.inset.webview.html = spec.html;
+        // Same kind/position/height and still alive — reuse. Rebind to the current hunk; the
+        // action bar's HTML is hunk-independent, so only deleted-lines content is re-rendered.
+        prev.filePath = filePath;
+        prev.hunkId = spec.hunkId;
+        if (spec.kind === 'deleted' && prev.html !== spec.html) {
+          prev.inset.webview.html = spec.html;
+          prev.html = spec.html;
+        }
         nextInsets.push(prev);
         existing[i] = undefined as any; // mark as consumed
       } else {
         // Position changed or inset was disposed by VSCode — recreate
-        const created = this.makeInset(editorKey, editor, spec.afterLine, spec.height, spec.html, key);
+        const created = this.makeInset(editorKey, editor, spec, filePath, key);
         if (created) nextInsets.push(created);
       }
     }
@@ -284,23 +227,28 @@ export class DecorationManager {
   private makeInset(
     editorKey: string,
     editor: vscode.TextEditor,
-    afterLine: number,
-    height: number,
-    html: string,
+    spec: { kind: InsetKind; afterLine: number; height: number; html: string; hunkId: string },
+    filePath: string,
     cacheKey: string,
   ): HunkInset | undefined {
     try {
+      // Only the action bar runs script; the deleted-lines inset (which renders file content)
+      // gets no script at all. Neither may load local resources.
       const inset = (vscode.window as any).createWebviewTextEditorInset(
-        editor, afterLine, height, { enableScripts: true }
+        editor, spec.afterLine, spec.height,
+        { enableScripts: spec.kind === 'action', localResourceRoots: [] }
       ) as vscode.WebviewEditorInset;
-      inset.webview.html = html;
-      const disposable = inset.webview.onDidReceiveMessage((msg: any) => {
-        if (msg.command === 'accept' || msg.command === 'discard') {
-          this.onAction?.(msg.command, msg.filePath, msg.hunkId);
+      inset.webview.html = spec.html;
+      const disposable = inset.webview.onDidReceiveMessage((msg: unknown) => {
+        if (spec.kind !== 'action' || entry.disposed) return;
+        const command = (msg as { command?: unknown } | null)?.command;
+        if (command === 'accept' || command === 'discard') {
+          this.onAction?.(command, entry.filePath, entry.hunkId);
         }
       });
       const entry: HunkInset = {
         inset, disposable, cacheKey, disposed: false,
+        html: spec.html, filePath, hunkId: spec.hunkId,
         disposeListener: inset.onDidDispose(() => {
           entry.disposed = true;
           // Re-apply if editor is still visible so insets are immediately rebuilt

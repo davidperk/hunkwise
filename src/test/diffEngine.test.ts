@@ -193,9 +193,16 @@ describe('hunkId', () => {
     assert.notEqual(hunkId(hunks[0]), hunkId(hunks[1]));
   });
 
-  it('id format is newStart:newLines:oldStart:oldLines', () => {
+  it('id format is newStart:newLines:oldStart:oldLines:contentDigest', () => {
     const hunks = computeHunks('a\nb\nc\n', 'a\nX\nc\n');
     const h = hunks[0];
-    assert.equal(hunkId(h), `${h.newStart}:${h.newLines}:${h.oldStart}:${h.oldLines}`);
+    assert.match(hunkId(h), new RegExp(`^${h.newStart}:${h.newLines}:${h.oldStart}:${h.oldLines}:[0-9a-f]{16}$`));
+  });
+
+  it('id changes when the hunk content changes at the same position (audit L-1)', () => {
+    const shown = computeHunks('a\nb\nc\n', 'a\nsafe()\nc\n')[0];
+    const swapped = computeHunks('a\nb\nc\n', 'a\ndrain()\nc\n')[0];
+    assert.equal(`${shown.newStart}:${shown.newLines}`, `${swapped.newStart}:${swapped.newLines}`);
+    assert.notEqual(hunkId(shown), hunkId(swapped));
   });
 });

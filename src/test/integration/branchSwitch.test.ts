@@ -3,9 +3,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import assert from 'assert';
 import {
-  getWorkspaceRoot, gitListTracked, gitGetBaseline,
-  sleep, waitForCondition, enableHunkwise, disableHunkwise,
-  writeFileExternally, cleanWorkspace, getStateManager,
+  getWorkspaceRoot, gitListTracked, gitGetBaseline, sleep, waitForCondition, enableHunkwise, disableHunkwise, writeFileExternally, cleanWorkspace, getStateManager, storeDir,
 } from './helpers';
 
 // ── Test suite ────────────────────────────────────────────────────────────────
@@ -161,7 +159,7 @@ suite('hunkwise clearOnBranchSwitch integration', function () {
 
   test('setClearOnBranchSwitch persists and can be toggled', async () => {
     const root = getWorkspaceRoot();
-    const settingsPath = path.join(root, '.vscode', 'hunkwise', 'settings.json');
+    const settingsPath = path.join(storeDir(), 'settings.json');
 
     await enableHunkwise();
 
@@ -190,7 +188,7 @@ suite('hunkwise clearOnBranchSwitch integration', function () {
 
   test('clearOnBranchSwitch setting survives disable-enable cycle', async () => {
     const root = getWorkspaceRoot();
-    const settingsPath = path.join(root, '.vscode', 'hunkwise', 'settings.json');
+    const settingsPath = path.join(storeDir(), 'settings.json');
 
     await enableHunkwise();
 
@@ -213,7 +211,7 @@ suite('hunkwise clearOnBranchSwitch integration', function () {
       'in-memory clearOnBranchSwitch should be restored after re-enable');
   });
 
-  test('.git/HEAD watcher triggers clearHunks on branch switch', async function () {
+  test('.git/HEAD watcher keeps pending reviews on branch switch', async function () {
     const root = getWorkspaceRoot();
     const gitDir = path.join(root, '.git');
     const gitHeadPath = path.join(gitDir, 'HEAD');
@@ -253,16 +251,14 @@ suite('hunkwise clearOnBranchSwitch integration', function () {
       : 'ref: refs/heads/fake-branch';
     fs.writeFileSync(gitHeadPath, fakeHead + '\n');
 
-    // Wait for watcher to trigger and clear hunks
-    await waitForCondition(() => {
-      const files = sm.getAllFiles() as Map<string, any>;
-      const s = files.get(path.join(root, 'branch-test.txt'));
-      return !s || s.status !== 'reviewing';
-    }, 5000);
+    // Give the watcher time to run the branch-switch re-baseline
+    await sleep(2000);
 
-    // Baseline should be updated
-    assert.strictEqual(gitGetBaseline(root, 'branch-test.txt'), 'after-switch\n',
-      'baseline should be updated after branch switch');
+    // Hardened behaviour (audit M-4): a pending review survives the switch untouched
+    const after = (sm.getAllFiles() as Map<string, any>).get(path.join(root, 'branch-test.txt'));
+    assert.ok(after && after.status === 'reviewing', 'pending review must survive a branch switch');
+    assert.strictEqual(gitGetBaseline(root, 'branch-test.txt'), 'before-switch\n',
+      'baseline of a file under review must not be replaced on branch switch');
 
     // Restore original HEAD
     fs.writeFileSync(gitHeadPath, currentHead + '\n');

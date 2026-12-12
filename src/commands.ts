@@ -5,8 +5,9 @@ import { StateManager } from './stateManager';
 import { FileWatcher } from './fileWatcher';
 import { ReviewPanel } from './reviewPanel';
 import { computeHunks, hunkId } from './diffEngine';
-import { upsertGitignore } from './gitignoreManager';
+import { normalizePath } from './pathNormalize';
 import { log } from './log';
+import { MAX_TRACKED_BYTES, isTrackableText } from './trackable';
 
 export function registerCommands(
   context: vscode.ExtensionContext,
@@ -53,13 +54,18 @@ async function enableHunkwise(
   onStateChanged: () => void
 ): Promise<void> {
   log('enable');
+  if (!stateManager.dir) {
+    void vscode.window.showErrorMessage('hunkwise needs a folder to be open.');
+    return;
+  }
   reviewPanel.setLoading(true);
   try {
     await Promise.all([
       new Promise(resolve => setTimeout(resolve, 750)),
       (async () => {
         await stateManager.setEnabled(true);
-        try { upsertGitignore(); } catch (err) { log(`upsertGitignore failed: ${err}`); }
+        // Upstream appended ".vscode/hunkwise/" to the project's .gitignore here. The store now
+        // lives outside the workspace, so the project is no longer modified.
         await stateManager.snapshotWorkspace((fp, isDir) => fileWatcher.shouldIgnore(fp, isDir));
       })(),
     ]);
@@ -74,29 +80,139 @@ async function disableHunkwise(
   onStateChanged: () => void
 ): Promise<void> {
   log('disable');
-  stateManager.setEnabled(false);
+  await stateManager.setEnabled(false);
   onStateChanged();
 }
 
+// ── helpers ─────────────────────────────────────────────────────────────────
+
+function findDoc(filePath: string): vscode.TextDocument | undefined {
+  const target = normalizePath(filePath);
+  return vscode.workspace.textDocuments.find(d => d.uri.scheme === 'file' && normalizePath(d.uri.fsPath) === target);
+}
+
+/**
+ * Discard and accept act on the editor buffer and save it. With unsaved edits in the buffer that
+ * would persist or swallow them (audit L-2), so refuse instead.
+ */
+function refuseIfDirty(filePath: string, action: string): boolean {
+  const doc = findDoc(filePath);
+  if (doc?.isDirty) {
+    void vscode.window.showWarningMessage(
+      `hunkwise: ${path.basename(filePath)} has unsaved changes. Save or revert them before you ${action}.`
+    );
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Remove a file hunkwise considers new. Moved to the Trash instead of unlinked: hunkwise keeps no
+ * copy of new files, so a misclassified file would otherwise be lost for good (audit M-3).
+ */
+async function moveToTrash(filePath: string): Promise<void> {
+  await vscode.workspace.fs.delete(vscode.Uri.file(filePath), { useTrash: true, recursive: false });
+}
+
+/**
+ * True if writing filePath would land inside the workspace: the nearest existing ancestor must
+ * resolve (through symlinks) under the workspace root, and nothing (e.g. a dangling symlink) may
+ * already exist at the path (audit L-6).
+ */
+function isSafeRestoreTarget(filePath: string): boolean {
+  const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+  if (!root) return false;
+  try {
+    fs.lstatSync(filePath);
+    return false; // something already exists there (writeFileSync would follow a symlink)
+  } catch (err: any) {
+    if (err?.code !== 'ENOENT') return false;
+  }
+  let dir = path.dirname(filePath);
+  while (!fs.existsSync(dir)) {
+    const parent = path.dirname(dir);
+    if (parent === dir) return false;
+    dir = parent;
+  }
+  try {
+    const rel = path.relative(fs.realpathSync(root), fs.realpathSync(dir));
+    return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
+  } catch {
+    return false;
+  }
+}
+
+/** True if `p` resolves (through symlinks) to `root` itself or somewhere under it. */
+function resolvesUnder(root: string, p: string): boolean {
+  const rel = path.relative(fs.realpathSync(root), fs.realpathSync(p));
+  return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
+}
+
+/**
+ * Why hunkwise must not write to (or trash) filePath, or undefined if it may. Saving a document
+ * opened through a symlink writes to the link's target, so a pending file that was swapped for a
+ * symlink to e.g. ~/.zshrc would otherwise receive the baseline on Discard.
+ * `allowSymlink`: the path may itself be a link (moving a link to the Trash leaves its target).
+ */
+function unsafeWriteReason(filePath: string, allowSymlink = false): string | undefined {
+  const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+  if (!root) return 'no workspace folder is open';
+  try {
+    const st = fs.lstatSync(filePath);
+    if (st.isSymbolicLink()) {
+      if (!allowSymlink) return 'it is a symbolic link';
+    } else if (!st.isFile()) {
+      return 'it is not a regular file';
+    }
+    if (!resolvesUnder(root, path.dirname(filePath))) return 'its folder resolves outside the workspace';
+    if (!st.isSymbolicLink() && !resolvesUnder(root, filePath)) return 'it resolves outside the workspace';
+    return undefined;
+  } catch (err) {
+    return `it could not be checked (${err instanceof Error ? err.message : err})`;
+  }
+}
+
+// ── bulk / file actions ─────────────────────────────────────────────────────
+
+/** Accept every pending file, or only `only` when given (the files the user was shown). */
 export async function acceptAllFiles(
   stateManager: StateManager,
-  onStateChanged: () => void
+  onStateChanged: () => void,
+  only?: string[]
 ): Promise<void> {
-  for (const filePath of Array.from(stateManager.getAllFiles().keys())) {
+  const targets = only ?? Array.from(stateManager.getAllFiles().keys());
+  for (const filePath of targets) {
     acceptFileByPath(stateManager, filePath, () => {});
   }
   onStateChanged();
 }
 
+/**
+ * Discard every pending file, or only `only` when given. The panel passes the list the user
+ * confirmed, so a file that arrives while the dialog is open is not discarded unseen.
+ */
 export async function discardAllFiles(
   stateManager: StateManager,
   fileWatcher: FileWatcher,
-  onStateChanged: () => void
+  onStateChanged: () => void,
+  only?: string[]
 ): Promise<void> {
-  for (const [filePath] of Array.from(stateManager.getAllFiles().entries())) {
+  const failed: string[] = [];
+  const targets = only ?? Array.from(stateManager.getAllFiles().entries())
+    .filter(([, s]) => s.status === 'reviewing')
+    .map(([fp]) => fp);
+  for (const filePath of targets) {
     try {
       await discardFileByPath(stateManager, fileWatcher, filePath, () => {});
-    } catch (err) { log(`discardAllFiles: failed to restore ${filePath}: ${err}`); }
+    } catch (err) {
+      log(`discardAllFiles: failed to restore ${filePath}: ${err}`);
+      failed.push(path.basename(filePath));
+    }
+  }
+  if (failed.length > 0) {
+    void vscode.window.showWarningMessage(
+      `hunkwise: ${failed.length} file(s) were not discarded: ${failed.slice(0, 5).join(', ')}${failed.length > 5 ? ', …' : ''}. See Output › Hunkwise.`
+    );
   }
   onStateChanged();
 }
@@ -107,14 +223,37 @@ export function acceptFileByPath(
   onStateChanged: () => void
 ): void {
   if (!stateManager.getFile(filePath)) return;
+  if (refuseIfDirty(filePath, 'accept it')) return;
   const basename = path.basename(filePath);
-  if (!fs.existsSync(filePath)) {
+  let st: fs.Stats | undefined;
+  try { st = fs.lstatSync(filePath); } catch { /* missing: handled below */ }
+  if (st?.isSymbolicLink()) {
+    void vscode.window.showWarningMessage(
+      `hunkwise: ${basename} is now a symbolic link. hunkwise will not store the file it points to; review it with your own version control.`
+    );
+    return;
+  }
+  // Only a regular text file within the size cap may become a baseline. Reading a FIFO would block
+  // the extension host; binary or oversized content is never stored (audit L-3).
+  if (st && (!st.isFile() || st.size > MAX_TRACKED_BYTES)) {
+    void vscode.window.showWarningMessage(
+      `hunkwise: ${basename} is no longer a regular text file under 5 MB, so it cannot be accepted here. Review it with your own version control.`
+    );
+    return;
+  }
+  if (!st) {
     // File was deleted — remove from tracking entirely
     log(`acceptFileByPath(${basename}): file not on disk, removeFile`);
     stateManager.removeFile(filePath);
   } else {
     // File exists (possibly empty) — accept current content as new baseline
     const content = fs.readFileSync(filePath, 'utf-8');
+    if (!isTrackableText(content)) {
+      void vscode.window.showWarningMessage(
+        `hunkwise: ${basename} now contains binary data, so it cannot be accepted here. Review it with your own version control.`
+      );
+      return;
+    }
     log(`acceptFileByPath(${basename}): file exists, exitReviewing with content.len=${content.length}`);
     stateManager.exitReviewing(filePath, content);
   }
@@ -129,32 +268,34 @@ export async function discardFileByPath(
 ): Promise<void> {
   const fileState = stateManager.getFile(filePath);
   if (!fileState) return;
+  if (fileState.baseline !== null && fs.existsSync(filePath) && findDoc(filePath)?.isDirty) {
+    throw new Error(`${path.basename(filePath)} has unsaved changes; save or revert them first`);
+  }
+  let present = false;
+  try { fs.lstatSync(filePath); present = true; } catch { /* missing */ }
+  if (present) {
+    // New file → Trash (a link itself may be trashed); existing file → overwritten in place.
+    const reason = unsafeWriteReason(filePath, fileState.baseline === null);
+    if (reason) throw new Error(`refusing to change ${path.basename(filePath)}: ${reason}`);
+  }
 
   fileWatcher.markSelfEdit(filePath);
   try {
     if (fileState.baseline === null) {
-      // New file (didn't exist before) — delete it
+      // New file (didn't exist before) — move it to the Trash
       if (fs.existsSync(filePath)) {
-        fs.unlinkSync(filePath);
+        await moveToTrash(filePath);
       }
-    } else if (fileState.baseline === '' && fs.existsSync(filePath)) {
-      // Existed as empty file — restore to empty
-      const uri = vscode.Uri.file(filePath);
-      const doc = await vscode.workspace.openTextDocument(uri);
-      const edit = new vscode.WorkspaceEdit();
-      const fullRange = new vscode.Range(
-        new vscode.Position(0, 0),
-        new vscode.Position(doc.lineCount - 1, doc.lineAt(doc.lineCount - 1).text.length)
-      );
-      edit.replace(uri, fullRange, '');
-      await vscode.workspace.applyEdit(edit);
-      await doc.save();
     } else if (!fs.existsSync(filePath)) {
-      // File was deleted — restore from baseline
+      // File was deleted — restore from baseline, but never write outside the workspace
+      if (!isSafeRestoreTarget(filePath)) {
+        throw new Error(`refusing to restore ${filePath}: target resolves outside the workspace or already exists`);
+      }
       fs.mkdirSync(path.dirname(filePath), { recursive: true });
-      fs.writeFileSync(filePath, fileState.baseline ?? '', 'utf-8');
+      fs.writeFileSync(filePath, fileState.baseline, { encoding: 'utf-8', flag: 'wx' });
       await vscode.window.showTextDocument(vscode.Uri.file(filePath));
     } else {
+      // Existing file (possibly existed as empty) — replace content with the baseline and save
       const uri = vscode.Uri.file(filePath);
       const doc = await vscode.workspace.openTextDocument(uri);
       const edit = new vscode.WorkspaceEdit();
@@ -162,9 +303,9 @@ export async function discardFileByPath(
         new vscode.Position(0, 0),
         new vscode.Position(doc.lineCount - 1, doc.lineAt(doc.lineCount - 1).text.length)
       );
-      edit.replace(uri, fullRange, fileState.baseline ?? '');
-      await vscode.workspace.applyEdit(edit);
-      await doc.save();
+      edit.replace(uri, fullRange, fileState.baseline);
+      if (!(await vscode.workspace.applyEdit(edit))) throw new Error(`could not edit ${path.basename(filePath)}`);
+      if (!(await doc.save())) throw new Error(`could not save ${path.basename(filePath)}`);
     }
   } finally {
     fileWatcher.clearSelfEdit(filePath);
@@ -192,15 +333,21 @@ export function acceptHunk(
   const fileState = stateManager.getFile(filePath);
   if (!fileState) { log(`acceptHunk(${basename}): no fileState, skip`); return; }
 
-  const doc = vscode.workspace.textDocuments.find(d => d.uri.scheme === 'file' && d.uri.fsPath === filePath);
+  const doc = findDoc(filePath);
   if (!doc) { log(`acceptHunk(${basename}): no doc found, skip`); return; }
+  // The buffer becomes the new baseline: never fold the user's unsaved edits into it
+  if (refuseIfDirty(filePath, 'accept this change')) return;
   const baselineStr = fileState.baseline ?? '';
   log(`acceptHunk(${basename}): doc.scheme=${doc.uri.scheme}, doc.len=${doc.getText().length}, baseline.len=${baselineStr.length}`);
 
   const hunks = computeHunks(fileState.baseline, doc.getText());
   log(`acceptHunk(${basename}): total hunks=${hunks.length}`);
   const hunk = hunks.find(h => hunkId(h) === id);
-  if (!hunk) { log(`acceptHunk(${basename}): hunk not found, skip`); return; }
+  if (!hunk) {
+    log(`acceptHunk(${basename}): hunk not found, skip`);
+    void vscode.window.showInformationMessage(`hunkwise: that change in ${basename} was modified after it was shown. Nothing was accepted; please review it again.`);
+    return;
+  }
 
   const originalNewStart = hunk.newStart;
 
@@ -252,6 +399,14 @@ export async function discardHunk(
 
   const fileState = stateManager.getFile(filePath);
   if (!fileState) { log(`discardHunk(${basename}): no fileState, skip`); return; }
+  // discardHunk saves the whole document: refuse rather than persist unrelated unsaved edits
+  if (refuseIfDirty(filePath, 'discard this change')) return;
+  const unsafe = unsafeWriteReason(filePath);
+  if (unsafe) {
+    log(`discardHunk(${basename}): refused, ${unsafe}`);
+    void vscode.window.showWarningMessage(`hunkwise: not discarding in ${basename}: ${unsafe}. Review it with your own version control.`);
+    return;
+  }
 
   const uri = vscode.Uri.file(filePath);
   const doc = await vscode.workspace.openTextDocument(uri);
@@ -259,7 +414,11 @@ export async function discardHunk(
   const allHunks = computeHunks(fileState.baseline, doc.getText());
   log(`discardHunk(${basename}): total hunks=${allHunks.length}`);
   const hunk = allHunks.find(h => hunkId(h) === id);
-  if (!hunk) { log(`discardHunk(${basename}): hunk not found, skip`); return; }
+  if (!hunk) {
+    log(`discardHunk(${basename}): hunk not found, skip`);
+    void vscode.window.showInformationMessage(`hunkwise: that change in ${basename} was modified after it was shown. Nothing was discarded; please review it again.`);
+    return;
+  }
 
   const originalNewStart = hunk.newStart;
 
@@ -291,17 +450,27 @@ export async function discardHunk(
       log(`discardHunk(${basename}): applyEdit failed, aborting`);
       return;
     }
-    const saved = vscode.workspace.textDocuments.find(d => d.uri.scheme === 'file' && d.uri.fsPath === filePath);
-    if (saved) await saved.save();
+    const saved = findDoc(filePath);
+    if (saved && !(await saved.save())) {
+      log(`discardHunk(${basename}): save failed`);
+      void vscode.window.showErrorMessage(`hunkwise: could not save ${basename} after discarding a change.`);
+      return;
+    }
     log(`discardHunk(${basename}): saved, doc.scheme=${saved?.uri.scheme ?? 'N/A'}, doc.len=${saved?.getText().length ?? 'N/A'}`);
     const currentText = saved?.getText() ?? doc.getText();
     const remainingHunks = computeHunks(fileState.baseline, currentText);
     log(`discardHunk(${basename}): remainingHunks=${remainingHunks.length}`);
     if (remainingHunks.length === 0) {
       if (fileState.baseline === null && fs.existsSync(filePath)) {
-        // New file (didn't exist before) fully discarded — remove from disk
-        log(`discardHunk(${basename}): new file fully discarded, deleting`);
-        try { fs.unlinkSync(filePath); } catch (err) { log(`discardHunk(${basename}): unlink failed: ${err}`); }
+        // New file (didn't exist before) fully discarded — move it to the Trash
+        log(`discardHunk(${basename}): new file fully discarded, moving to Trash`);
+        try {
+          await moveToTrash(filePath);
+        } catch (err) {
+          log(`discardHunk(${basename}): move to Trash failed: ${err}`);
+          void vscode.window.showErrorMessage(`hunkwise: could not move ${basename} to the Trash; the file was kept.`);
+          return;
+        }
       }
       log(`discardHunk(${basename}): no hunks left, exitReviewing`);
       stateManager.exitReviewing(filePath);
@@ -314,4 +483,3 @@ export async function discardHunk(
     fileWatcher.clearSelfEdit(filePath);
   }
 }
-

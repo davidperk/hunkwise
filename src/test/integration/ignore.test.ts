@@ -4,9 +4,7 @@ import * as path from 'path';
 import assert from 'assert';
 import { execSync } from 'child_process';
 import {
-  getWorkspaceRoot, hunkwiseGitEnv, gitListTracked,
-  sleep, waitForCondition, enableHunkwise, disableHunkwise,
-  writeFileExternally, writeFileViaVSCode, cleanWorkspace,
+  getWorkspaceRoot, hunkwiseGitEnv, gitListTracked, sleep, waitForCondition, enableHunkwise, disableHunkwise, writeFileExternally, writeFileViaVSCode, cleanWorkspace, storeDir, hunkwiseGitCwd,
 } from './helpers';
 
 // ── Test suite ────────────────────────────────────────────────────────────────
@@ -169,7 +167,7 @@ suite('hunkwise ignore/gitignore integration', function () {
 
   test('ignorePatterns changed externally in settings.json triggers sync on reload', async () => {
     const root = getWorkspaceRoot();
-    const settingsPath = path.join(root, '.vscode', 'hunkwise', 'settings.json');
+    const settingsPath = path.join(storeDir(), 'settings.json');
 
     // Create files
     const ignoredFile = path.join(root, 'logs', 'app.log');
@@ -227,12 +225,11 @@ suite('hunkwise ignore/gitignore integration', function () {
     // Inject stale-dir/old.txt directly into the git index, bypassing StateManager.
     const env = hunkwiseGitEnv(root);
     const hash = execSync('git hash-object -w --stdin', {
-      cwd: root, env, encoding: 'utf-8', input: 'stale data\n',
+      cwd: hunkwiseGitCwd(), env, encoding: 'utf-8', input: 'stale data\n',
     }).trim();
     execSync(`git update-index --add --cacheinfo 100644,${hash},stale-dir/old.txt`, {
-      cwd: root, env,
+      cwd: hunkwiseGitCwd(), env,
     });
-    execSync('git commit --amend --no-edit --allow-empty', { cwd: root, env });
 
     // Verify the stale file is now in git (simulating leftover from previous session)
     tracked = gitListTracked(root);

@@ -5,19 +5,22 @@ import * as path from 'path';
 import * as os from 'os';
 import { HunkwiseGit } from '../hunkwiseGit';
 
-let tmpDir: string;
+let tmpDir: string;     // the "workspace"
+let storeRoot: string;  // stands in for VS Code's per-workspace extension storage
 let hunkwiseDir: string;
 let git: HunkwiseGit;
 
 before(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hunkwise-test-'));
-  hunkwiseDir = path.join(tmpDir, '.vscode', 'hunkwise');
+  storeRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hunkwise-store-'));
+  hunkwiseDir = path.join(storeRoot, 'molon.hunkwise');
   git = new HunkwiseGit(hunkwiseDir, tmpDir);
   await git.initGit();
 });
 
 after(() => {
   fs.rmSync(tmpDir, { recursive: true, force: true });
+  fs.rmSync(storeRoot, { recursive: true, force: true });
 });
 
 describe('HunkwiseGit', () => {
@@ -95,25 +98,25 @@ describe('HunkwiseGit', () => {
     it('getBaseline is immediately available after snapshotBatch', async () => {
       const filePath = path.join(tmpDir, 'immediate.txt');
       await git.snapshotBatch([{ filePath, content: 'immediate\n' }]);
-      // Must be readable right away without any extra commit
+      // Must be readable right away (baselines live in the index; there are no commits)
       assert.equal(await git.getBaseline(filePath), 'immediate\n');
     });
 
-    it('snapshot after snapshotBatch does not lose batch files from HEAD', async () => {
+    it('snapshot after snapshotBatch does not lose batch files from the index', async () => {
       // Reproduce: snapshotBatch adds fileA, then snapshot adds fileB.
-      // After both commits, fileA must still be in HEAD (listTrackedFiles).
+      // Afterwards fileA must still be tracked (listTrackedFiles).
       const fileA = path.join(tmpDir, 'batch-persist-a.txt');
       const fileB = path.join(tmpDir, 'batch-persist-b.txt');
       await git.snapshotBatch([{ filePath: fileA, content: 'aaa\n' }]);
       await git.snapshot(fileB, 'bbb\n');
       const tracked = await git.listTrackedFiles();
-      assert.ok(tracked.includes(fileA), `fileA should be in HEAD after subsequent snapshot (tracked: ${tracked.join(', ')})`);
-      assert.ok(tracked.includes(fileB), `fileB should be in HEAD`);
+      assert.ok(tracked.includes(fileA), `fileA should be tracked after subsequent snapshot (tracked: ${tracked.join(', ')})`);
+      assert.ok(tracked.includes(fileB), `fileB should be tracked`);
       assert.equal(await git.getBaseline(fileA), 'aaa\n');
       assert.equal(await git.getBaseline(fileB), 'bbb\n');
     });
 
-    it('snapshotBatch after snapshotBatch preserves all files in HEAD', async () => {
+    it('snapshotBatch after snapshotBatch preserves all files', async () => {
       const fileC = path.join(tmpDir, 'batch2-c.txt');
       const fileD = path.join(tmpDir, 'batch2-d.txt');
       await git.snapshotBatch([{ filePath: fileC, content: 'ccc\n' }]);
@@ -223,7 +226,7 @@ describe('HunkwiseGit', () => {
 
     it('renamed file appears in listTrackedFiles with new path', async () => {
       const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'hunkwise-rename-list-'));
-      const g2 = new HunkwiseGit(path.join(dir2, '.vscode', 'hunkwise'), dir2);
+      const g2 = new HunkwiseGit(path.join(dir2, 'storage'), dir2);
       await g2.initGit();
       const oldPath = path.join(dir2, 'a.txt');
       const newPath = path.join(dir2, 'b.txt');
@@ -240,7 +243,7 @@ describe('HunkwiseGit', () => {
     it('returns empty when nothing tracked', async () => {
       // fresh instance to avoid interference
       const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'hunkwise-list-'));
-      const g2 = new HunkwiseGit(path.join(dir2, '.vscode', 'hunkwise'), dir2);
+      const g2 = new HunkwiseGit(path.join(dir2, 'storage'), dir2);
       await g2.initGit();
       const files = await g2.listTrackedFiles();
       assert.deepEqual(files, []);
@@ -250,7 +253,7 @@ describe('HunkwiseGit', () => {
     it('returns tracked file paths', async () => {
       const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'hunkwise-list2-'));
       const root = dir2;
-      const g2 = new HunkwiseGit(path.join(dir2, '.vscode', 'hunkwise'), root);
+      const g2 = new HunkwiseGit(path.join(dir2, 'storage'), root);
       await g2.initGit();
       const f1 = path.join(root, 'a.txt');
       const f2 = path.join(root, 'b.txt');
@@ -267,7 +270,7 @@ describe('HunkwiseGit', () => {
     it('handles non-ASCII file paths correctly', async () => {
       const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'hunkwise-nonascii-'));
       const root = dir2;
-      const g2 = new HunkwiseGit(path.join(dir2, '.vscode', 'hunkwise'), root);
+      const g2 = new HunkwiseGit(path.join(dir2, 'storage'), root);
       await g2.initGit();
       const f1 = path.join(root, 'メール一覧.xlsx');
       const f2 = path.join(root, 'sub', '日本語ファイル.txt');
@@ -286,12 +289,12 @@ describe('HunkwiseGit', () => {
     });
 
     it('NFD paths from snapshot are found by listTrackedFiles as NFC', async () => {
-      // On macOS, readdir may return NFD paths while git ls-tree returns NFC.
+      // On macOS, readdir may return NFD paths while git ls-files returns NFC.
       // Both snapshot (which stores NFD from filesystem) and listTrackedFiles (NFC from git)
       // must agree on paths so that Set/Map lookups match.
       const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'hunkwise-nfc-'));
       const root = dir2;
-      const g2 = new HunkwiseGit(path.join(dir2, '.vscode', 'hunkwise'), root);
+      const g2 = new HunkwiseGit(path.join(dir2, 'storage'), root);
       await g2.initGit();
       // が in NFD = か (U+304B) + combining dakuten (U+3099)
       const nfdName = '\u304b\u3099\u30c8\u3099.txt'; // がド.txt in NFD
@@ -318,7 +321,7 @@ describe('HunkwiseGit', () => {
     it('renameFile handles directory renames', async () => {
       const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'hunkwise-dirren-'));
       const root = dir2;
-      const g2 = new HunkwiseGit(path.join(dir2, '.vscode', 'hunkwise'), root);
+      const g2 = new HunkwiseGit(path.join(dir2, 'storage'), root);
       await g2.initGit();
       const oldDir = path.join(root, 'oldDir');
       const newDir = path.join(root, 'newDir');
@@ -345,7 +348,7 @@ describe('HunkwiseGit', () => {
   describe('settings', () => {
     it('returns defaults when no settings file exists', () => {
       const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'hunkwise-settings-'));
-      const g2 = new HunkwiseGit(path.join(dir2, '.vscode', 'hunkwise'), dir2);
+      const g2 = new HunkwiseGit(path.join(dir2, 'storage'), dir2);
       const s = g2.loadSettings();
       const expectedDefaults = process.platform === 'darwin' ? ['.git', '.DS_Store'] : ['.git'];
       assert.deepEqual(s.ignorePatterns, expectedDefaults);
@@ -355,7 +358,7 @@ describe('HunkwiseGit', () => {
 
     it('round-trips settings', () => {
       const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'hunkwise-settings2-'));
-      const g2 = new HunkwiseGit(path.join(dir2, '.vscode', 'hunkwise'), dir2);
+      const g2 = new HunkwiseGit(path.join(dir2, 'storage'), dir2);
       g2.saveSettings({ ignorePatterns: ['node_modules', 'dist'], respectGitignore: false, clearOnBranchSwitch: false, quoteRotationInterval: 60, useDiffEditor: false, showInlineDecorations: true });
       const s = g2.loadSettings();
       assert.deepEqual(s.ignorePatterns, ['node_modules', 'dist']);
@@ -366,7 +369,7 @@ describe('HunkwiseGit', () => {
 
     it('round-trips quoteRotationInterval set to 0', () => {
       const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'hunkwise-settings-qri0-'));
-      const g2 = new HunkwiseGit(path.join(dir2, '.vscode', 'hunkwise'), dir2);
+      const g2 = new HunkwiseGit(path.join(dir2, 'storage'), dir2);
       g2.saveSettings({ ignorePatterns: ['.git'], respectGitignore: true, clearOnBranchSwitch: false, quoteRotationInterval: 0, useDiffEditor: false, showInlineDecorations: true });
       const s = g2.loadSettings();
       assert.equal(s.quoteRotationInterval, 0);
@@ -375,7 +378,7 @@ describe('HunkwiseGit', () => {
 
     it('round-trips quoteRotationInterval with custom value', () => {
       const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'hunkwise-settings-qri-'));
-      const g2 = new HunkwiseGit(path.join(dir2, '.vscode', 'hunkwise'), dir2);
+      const g2 = new HunkwiseGit(path.join(dir2, 'storage'), dir2);
       g2.saveSettings({ ignorePatterns: ['.git'], respectGitignore: true, clearOnBranchSwitch: false, quoteRotationInterval: 30, useDiffEditor: false, showInlineDecorations: true });
       const s = g2.loadSettings();
       assert.equal(s.quoteRotationInterval, 30);
@@ -384,13 +387,13 @@ describe('HunkwiseGit', () => {
 
     it('loadSettings defaults quoteRotationInterval when missing from file', () => {
       const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'hunkwise-settings-qri-missing-'));
-      fs.mkdirSync(path.join(dir2, '.vscode', 'hunkwise'), { recursive: true });
+      fs.mkdirSync(path.join(dir2, 'storage'), { recursive: true });
       fs.writeFileSync(
-        path.join(dir2, '.vscode', 'hunkwise', 'settings.json'),
+        path.join(dir2, 'storage', 'settings.json'),
         JSON.stringify({ ignorePatterns: ['.git'], respectGitignore: true, clearOnBranchSwitch: false }),
         'utf-8'
       );
-      const g2 = new HunkwiseGit(path.join(dir2, '.vscode', 'hunkwise'), dir2);
+      const g2 = new HunkwiseGit(path.join(dir2, 'storage'), dir2);
       const s = g2.loadSettings();
       assert.equal(s.quoteRotationInterval, 30);
       fs.rmSync(dir2, { recursive: true, force: true });
@@ -398,11 +401,11 @@ describe('HunkwiseGit', () => {
 
     it('mergeDefaultSettings fills missing fields', () => {
       const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'hunkwise-merge-'));
-      const g2 = new HunkwiseGit(path.join(dir2, '.vscode', 'hunkwise'), dir2);
+      const g2 = new HunkwiseGit(path.join(dir2, 'storage'), dir2);
       // Write partial settings (no respectGitignore, no quoteRotationInterval)
-      fs.mkdirSync(path.join(dir2, '.vscode', 'hunkwise'), { recursive: true });
+      fs.mkdirSync(path.join(dir2, 'storage'), { recursive: true });
       fs.writeFileSync(
-        path.join(dir2, '.vscode', 'hunkwise', 'settings.json'),
+        path.join(dir2, 'storage', 'settings.json'),
         JSON.stringify({ ignorePatterns: ['dist'] }),
         'utf-8'
       );
@@ -417,7 +420,7 @@ describe('HunkwiseGit', () => {
 
     it('mergeDefaultSettings preserves all existing fields', () => {
       const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'hunkwise-merge2-'));
-      const g2 = new HunkwiseGit(path.join(dir2, '.vscode', 'hunkwise'), dir2);
+      const g2 = new HunkwiseGit(path.join(dir2, 'storage'), dir2);
       g2.saveSettings({ ignorePatterns: ['custom'], respectGitignore: false, clearOnBranchSwitch: false, quoteRotationInterval: 30, useDiffEditor: false, showInlineDecorations: true });
       const merged = g2.mergeDefaultSettings({ ignorePatterns: ['.git'], respectGitignore: true, clearOnBranchSwitch: false, quoteRotationInterval: 60, useDiffEditor: false, showInlineDecorations: true });
       assert.deepEqual(merged.ignorePatterns, ['custom']);
@@ -430,7 +433,7 @@ describe('HunkwiseGit', () => {
   describe('destroyGit', () => {
     it('removes the git directory', async () => {
       const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'hunkwise-destroy-'));
-      const hDir = path.join(dir2, '.vscode', 'hunkwise');
+      const hDir = path.join(dir2, 'storage');
       const g2 = new HunkwiseGit(hDir, dir2);
       await g2.initGit();
       assert.ok(fs.existsSync(path.join(hDir, 'git')));
@@ -441,7 +444,7 @@ describe('HunkwiseGit', () => {
 
     it('preserves settings.json after destroy', async () => {
       const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'hunkwise-destroy2-'));
-      const hDir = path.join(dir2, '.vscode', 'hunkwise');
+      const hDir = path.join(dir2, 'storage');
       const g2 = new HunkwiseGit(hDir, dir2);
       await g2.initGit();
       g2.saveSettings({ ignorePatterns: ['dist'], respectGitignore: false, clearOnBranchSwitch: false, quoteRotationInterval: 60, useDiffEditor: false, showInlineDecorations: true });

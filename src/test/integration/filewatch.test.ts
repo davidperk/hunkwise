@@ -3,9 +3,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import assert from 'assert';
 import {
-  getWorkspaceRoot, gitListTracked, gitGetBaseline,
-  sleep, waitForCondition, enableHunkwise, disableHunkwise,
-  writeFileExternally, cleanWorkspace, getStateManager,
+  getWorkspaceRoot, gitListTracked, gitGetBaseline, sleep, waitForCondition, enableHunkwise, disableHunkwise, writeFileExternally, cleanWorkspace, getStateManager, storeDir,
 } from './helpers';
 
 // ── Test suite ────────────────────────────────────────────────────────────────
@@ -52,7 +50,7 @@ suite('hunkwise file watcher integration', function () {
     writeFileExternally(path.join(root, 'file.txt'), 'hello\n');
     await enableHunkwise();
 
-    const gitDir = path.join(root, '.vscode', 'hunkwise', 'git');
+    const gitDir = path.join(storeDir(), 'git');
     await waitForCondition(() => fs.existsSync(gitDir), 5000);
 
     await disableHunkwise();

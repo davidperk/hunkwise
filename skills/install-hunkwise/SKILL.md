@@ -1,138 +1,84 @@
 ---
 name: install-hunkwise
-description: Install the hunkwise VSCode extension from source. Use this skill whenever the user asks to install, build, package, or reinstall hunkwise, or when they want to load the latest changes into VSCode.
+description: Build and install the hardened hunkwise fork from a pinned commit. Only run this when the user explicitly asks and has reviewed the steps; never run it unattended.
 disable-model-invocation: true
 ---
 
-# Install hunkwise
+# Install hunkwise (hardened fork)
 
-hunkwise is a VSCode extension that uses a proposed (private) API — `editorInsets` — so it cannot be installed from the marketplace and requires a special setup.
+hunkwise uses a proposed VS Code API (`editorInsets`), so it cannot come from the Marketplace. You
+build a `.vsix` yourself. Every step that executes repository or npm code runs in a **disposable
+build environment**: a VM or container with no credentials, no SSH agent, no mounted home
+directory and network access only to the npm registry. The developer machine only receives the
+finished `.vsix` and its checksum.
+
+What changed versus upstream, and why, is in `SECURITY-HARDENING.md`.
 
 ## Prerequisites
 
-- Node.js (>=18) and npm available
-- git available
-- `code` CLI resolvable (see Step 3 for platform-specific paths)
+- Build environment: Node.js ≥ 18, npm, git ≥ 2.32.
+- Developer machine: VS Code ≥ 1.90 with the `code` CLI, and git ≥ 2.32.
 
-## Steps
+## 1. Fetch a pinned commit (build environment)
 
-### Step 1: Clone the repository
-
-Clone into a uniquely named temp directory to avoid conflicts:
+Use the exact commit you reviewed. Do not use a branch name.
 
 ```bash
-HUNKWISE_TMP=$(mktemp -d /tmp/hunkwise-XXXXXX)
-git clone https://github.com/molon/hunkwise.git "$HUNKWISE_TMP"
-cd "$HUNKWISE_TMP"
+COMMIT=<reviewed commit SHA>
+git clone --no-checkout <your fork URL> hunkwise && cd hunkwise
+git -c core.hooksPath=/dev/null checkout --detach "$COMMIT"
+git rev-parse HEAD   # must print $COMMIT
 ```
 
-On Windows, use a timestamp-based name:
-
-```bat
-set HUNKWISE_TMP=%TEMP%\hunkwise-%DATE:~-4%%DATE:~3,2%%DATE:~0,2%-%TIME:~0,2%%TIME:~3,2%%TIME:~6,2%
-git clone https://github.com/molon/hunkwise.git %HUNKWISE_TMP%
-cd %HUNKWISE_TMP%
-```
-
-Remember the directory path — you'll need it for cleanup in Step 6.
-
-### Step 2: Install dependencies and compile
+## 2. Install dependencies without lifecycle scripts (build environment)
 
 ```bash
-npm install
-npm run compile
+npm ci --ignore-scripts
+npm audit --omit=dev   # runtime tree: expect diff + ignore, no advisories
+npm test               # unit tests, including the hardening regressions
 ```
 
-If compilation fails, stop and surface the TypeScript errors to the user.
-
-### Step 3: Package with vsce
+## 3. Package with a pinned vsce (build environment)
 
 ```bash
-npx @vscode/vsce package --allow-missing-repository
+npm_config_ignore_scripts=true npx --yes @vscode/vsce@4.1.1 package --allow-missing-repository
+shasum -a 256 hunkwise-*.vsix
 ```
 
-This produces `hunkwise-<version>.vsix` in the project root. Do NOT use `--no-dependencies` — runtime dependencies (`ignore`, `diff`) must be bundled.
+Do not use `--no-dependencies`: the runtime dependencies (`diff`, `ignore`) must be bundled.
+Before copying the `.vsix` out, list its contents (`unzip -l hunkwise-*.vsix`). Expect `out/`,
+`media/`, `node_modules/diff`, `node_modules/ignore` and the manifest, and nothing else.
 
-### Step 4: Detect installed VSCode builds and install the .vsix
+## 4. Install into a dedicated profile (developer machine)
 
-First, detect which VSCode builds are installed, then install into **all** of them.
-
-**Known CLI paths by platform:**
-
-| Platform | Build | CLI path |
-|----------|-------|----------|
-| macOS | Stable | `/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code` |
-| macOS | Insiders | `/Applications/Visual Studio Code - Insiders.app/Contents/Resources/app/bin/code` |
-| Windows | Stable | `%LOCALAPPDATA%\Programs\Microsoft VS Code\bin\code.cmd` |
-| Windows | Insiders | `%LOCALAPPDATA%\Programs\Microsoft VS Code Insiders\bin\code-insiders.cmd` |
-| Linux | Stable | `code` (in PATH) |
-| Linux | Insiders | `code-insiders` (in PATH) |
-
-**macOS/Linux — detect and install into all present builds:**
+Copy the `.vsix` across and check the checksum against step 3. Then install it into its own
+profile, so your main profile and its other extensions are unaffected:
 
 ```bash
-VSIX=$(ls -t hunkwise-*.vsix | head -1)
-for CLI in \
-  "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code" \
-  "/Applications/Visual Studio Code - Insiders.app/Contents/Resources/app/bin/code" \
-  "$(command -v code 2>/dev/null)" \
-  "$(command -v code-insiders 2>/dev/null)"; do
-  [ -x "$CLI" ] && "$CLI" --install-extension "$VSIX" --force
-done
+shasum -a 256 hunkwise-*.vsix
+code --profile hunkwise --install-extension hunkwise-<version>.vsix
 ```
 
-**Windows — detect and install into all present builds:**
+## 5. Enable the proposed API for that launch only
 
-```bat
-REM Use the actual .vsix filename produced by vsce in Step 3
-for %%f in (hunkwise-*.vsix) do set VSIX=%%f
-set STABLE=%LOCALAPPDATA%\Programs\Microsoft VS Code\bin\code.cmd
-set INSIDERS=%LOCALAPPDATA%\Programs\Microsoft VS Code Insiders\bin\code-insiders.cmd
-if exist "%STABLE%" "%STABLE%" --install-extension %VSIX% --force
-if exist "%INSIDERS%" "%INSIDERS%" --install-extension %VSIX% --force
-```
-
-### Step 5: Configure proposed API (one-time setup per build)
-
-Because hunkwise uses a proposed API, each installed VSCode build must be told to enable it via its own `argv.json` in the **user config directory**. Apply to every build detected in Step 4 — skip any build where `"molon.hunkwise"` is already present.
-
-**`argv.json` locations (same builds as Step 4):**
-
-| Platform | Build | Path |
-|----------|-------|------|
-| macOS/Linux | Stable | `~/.vscode/argv.json` |
-| macOS/Linux | Insiders | `~/.vscode-insiders/argv.json` |
-| Windows | Stable | `%USERPROFILE%\.vscode\argv.json` |
-| Windows | Insiders | `%USERPROFILE%\.vscode-insiders\argv.json` |
-
-For each relevant `argv.json`: read the existing file, then add or merge `"enable-proposed-api"` — do not overwrite other fields:
-
-```json
-{
-  "enable-proposed-api": ["molon.hunkwise"]
-}
-```
-
-If the key already exists with other values, append `"molon.hunkwise"` rather than replacing the array.
-
-### Step 6: Clean up
-
-Delete the cloned directory:
+Prefer a launch flag to editing `argv.json`. The flag applies only to the window you start:
 
 ```bash
-rm -rf "$HUNKWISE_TMP"
+code --profile hunkwise --enable-proposed-api molon.hunkwise /path/to/project
 ```
 
-On Windows: `rmdir /s /q %HUNKWISE_TMP%`
+The extension runs only in trusted workspaces. It is disabled in Restricted Mode.
 
-### Step 7: Restart VSCode
+## Uninstall and clean up
 
-Tell the user to **fully quit and reopen VSCode** (not just close the window) for the extension and proposed API setting to take effect.
+1. In the hunkwise profile, run **hunkwise: Delete Stored Baselines (All Workspaces)**.
+2. Uninstall the extension: `code --profile hunkwise --uninstall-extension molon.hunkwise`.
+3. If you previously used upstream hunkwise ≤ 0.0.29, delete any `.vscode/hunkwise/` directories
+   it left in your projects. They contain copies of file contents.
 
 ## Notes
 
-- The `enabledApiProposals: ["editorInsets"]` field in `package.json` enables `vscode.window.createWebviewTextEditorInset`, used to embed per-hunk Accept/Discard buttons inline in the editor. Without this, the buttons will not appear.
-- Settings are stored in `.vscode/hunkwise/settings.json` within the workspace, not in VSCode global settings.
-- If the extension fails to activate, check the exthost log:
-  - macOS: `~/Library/Application Support/Code[-Insiders]/logs/<timestamp>/window1/exthost/exthost.log`
-  - Windows: `%APPDATA%\Code[-Insiders]\logs\<timestamp>\window1\exthost\exthost.log`
+- Baselines and settings live in VS Code's per-workspace extension storage
+  (`…/User/workspaceStorage/<id>/molon.hunkwise/`), not in the project.
+- If the extension fails to activate, check the extension host log under
+  `~/Library/Application Support/Code/logs/<timestamp>/window1/exthost/` (macOS).

@@ -3,7 +3,7 @@
 const vscode = /** @type {any} */ (globalThis).acquireVsCodeApi();
 const app = document.getElementById('app');
 
-/** @type {{ enabled: boolean, ignorePatterns: string[], respectGitignore: boolean, clearOnBranchSwitch: boolean, quoteRotationInterval: number, useDiffEditor: boolean, showInlineDecorations: boolean, totalFiles: number, totalAdded: number, totalRemoved: number, files: any[] } | null} */
+/** @type {{ enabled: boolean, ignorePatterns: string[], protectedPatterns?: string[], respectGitignore: boolean, clearOnBranchSwitch: boolean, quoteRotationInterval: number, useDiffEditor: boolean, showInlineDecorations: boolean, totalFiles: number, totalAdded: number, totalRemoved: number, files: any[] } | null} */
 let currentState = null;
 /** @type {Set<string>} */
 const expandedFiles = new Set();
@@ -310,11 +310,14 @@ function renderSettingsScreen(state) {
 
   const patternList = el('div', 'pattern-list');
 
-  // Protected system rule — always enforced, cannot be removed
-  const protectedRow = el('div', 'pattern-row-inner pattern-row-protected');
-  protectedRow.appendChild(el('span', 'pattern-text', '.vscode/hunkwise'));
-  protectedRow.appendChild(el('span', 'pattern-lock', '🔒'));
-  patternList.appendChild(protectedRow);
+  // Protected rules (secret files, legacy store) — always enforced, cannot be removed
+  for (const pattern of (state.protectedPatterns || [])) {
+    const protectedRow = el('div', 'pattern-row-inner pattern-row-protected');
+    protectedRow.appendChild(el('span', 'pattern-text', pattern));
+    protectedRow.appendChild(el('span', 'pattern-lock', '🔒'));
+    protectedRow.title = 'Always excluded so secrets are never copied into the baseline store';
+    patternList.appendChild(protectedRow);
+  }
 
   for (const folder of state.ignorePatterns) {
     const inner = el('div', 'pattern-row-inner');
@@ -357,7 +360,7 @@ function renderSettingsScreen(state) {
   // ── Disable ──
   const disableSection = el('div', 'settings-section settings-section-danger');
   disableSection.appendChild(el('div', 'settings-section-title', 'Danger Zone'));
-  disableSection.appendChild(el('p', 'settings-section-desc', 'Disables hunkwise and clears all tracked state for this project.'));
+  disableSection.appendChild(el('p', 'settings-section-desc', 'Disables hunkwise and deletes this project\'s stored baselines (kept in VS Code\'s extension storage, outside the project).'));
   disableSection.appendChild(btn('Disable hunkwise', 'btn-disable', () => {
     vscode.postMessage({ command: 'disable' });
   }));

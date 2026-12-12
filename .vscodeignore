@@ -13,3 +13,9 @@ node_modules/**
 tsconfig*.json
 package-lock.json
 README.zh.md
+
+# hardened fork: keep test configs and developer files out of the .vsix
+.vscode-test*.mjs
+.gitignore
+Makefile
+CLAUDE.md
