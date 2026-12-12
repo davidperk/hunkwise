@@ -23,16 +23,19 @@ AI coding tools like [Claude Code](https://docs.anthropic.com/en/docs/claude-cod
 - Added lines highlighted in green, removed lines highlighted in red
 - Sidebar panel lists all pending files with hunk details and batch actions
 - New files and deleted files are tracked and displayed
-- State persisted across VSCode restarts via a lightweight internal git repo
-- Respects `.gitignore` and custom ignore patterns
+- State persisted across VSCode restarts via a private, hardened git object store kept outside your project
+- Respects `.gitignore` (including ancestor `.gitignore` files and `.git/info/exclude`) and custom ignore patterns
+- Never tracks common secret files (`.env*`, keys, keystores, mnemonics, credential files)
+
+> **This is a security-hardened fork of hunkwise 0.0.29.** See [`SECURITY-HARDENING.md`](SECURITY-HARDENING.md) for what changed and why.
 
 ## Installation
 
 hunkwise uses a [proposed VSCode API](https://code.visualstudio.com/api/advanced-topics/using-proposed-api) (`editorInsets`) and cannot be installed from the marketplace.
 
-Just tell your AI tool:
+Build the `.vsix` in a disposable environment from a pinned commit, review it, then install it into a dedicated VS Code profile. The procedure is in [`skills/install-hunkwise/SKILL.md`](skills/install-hunkwise/SKILL.md). Do not install from an unpinned branch, and do not let an AI tool run the procedure unattended.
 
-> Run this skill: <https://github.com/molon/hunkwise/blob/main/skills/install-hunkwise/SKILL.md>
+hunkwise is disabled in Restricted Mode: it only runs in workspaces you have marked as trusted.
 
 ## Usage
 
@@ -70,26 +73,36 @@ You can drag both the hunkwise panel and the Claude Code panel into the Chat pan
 | `hunkwise: Enable` | Enable hunkwise and snapshot the workspace |
 | `hunkwise: Disable` | Disable hunkwise and clear all state |
 | `hunkwise: Settings` | Open the settings panel |
+| `hunkwise: Delete Stored Baselines (All Workspaces)` | Delete every workspace's stored baselines and settings |
 
 ## Settings
 
-Settings are stored in `.vscode/hunkwise/settings.json` and can be changed via the settings panel:
+Settings are stored in VS Code's per-workspace extension storage (outside your project, `…/workspaceStorage/<id>/molon.hunkwise/settings.json`) and can be changed via the settings panel:
 
 | Setting | Default | Description |
 | ------- | ------- | ----------- |
 | `ignorePatterns` | `[".git"]` | Glob patterns to exclude from tracking |
 | `respectGitignore` | `true` | Whether to honor `.gitignore` rules |
-| `clearOnBranchSwitch` | `false` | Automatically clear all pending hunks when git branch changes |
+| `clearOnBranchSwitch` | `false` | When the git branch changes, adopt the checked-out files as baselines. Files already under review keep their pending changes |
 
-## .gitignore
+## Your project is not modified
 
-When enabled, hunkwise automatically adds `.vscode/hunkwise/` to your `.gitignore`.
+hunkwise stores nothing inside your workspace and does not edit your `.gitignore`. A `.vscode/hunkwise/` directory left by upstream hunkwise ≤ 0.0.29 (or committed to a repository) is never read or executed. hunkwise shows a one-time warning so you can inspect and delete it.
 
 ## How it works
 
 ### Baseline tracking
 
-When hunkwise is enabled, it snapshots all workspace files into a private git repository at `.vscode/hunkwise/git/`. This repo stores **baselines** — the content of each file at the moment hunkwise starts tracking. The repo always has exactly one commit (each mutation does `--amend`).
+When hunkwise is enabled, it snapshots the workspace's text files into a private git object store in VS Code's per-workspace extension storage. This store holds **baselines**: the content of each file at the moment hunkwise starts tracking. Binary files, files over 5 MB, symlinks and protected secret files are not tracked.
+
+The store is hardened:
+
+- It lives outside the workspace, so a repository cannot plant hooks or config in it.
+- Baselines live only in git's index. There are no commits, refs or reflogs, so no hooks run and no signing is attempted.
+- Every git call runs with no global or system config, hooks disabled, fsmonitor disabled, and an empty work tree.
+- Superseded and removed baselines are pruned, so old file contents cannot be recovered from the store.
+
+Requires git ≥ 2.32.
 
 When an external tool modifies a file, hunkwise diffs the current content against the stored baseline to produce hunks. Accepting a hunk updates the baseline; discarding a hunk restores the baseline content.
 
@@ -112,8 +125,9 @@ This means you can freely edit files while hunkwise is enabled, and only tool-ge
 
 Files can be excluded from tracking via two mechanisms:
 
-1. **ignorePatterns** in `.vscode/hunkwise/settings.json` — custom patterns (default: `[".git"]`, plus `".DS_Store"` on macOS)
-2. **`.gitignore`** — when `respectGitignore` is true (default), workspace `.gitignore` rules are honored
+1. **Protected patterns**: always on and shown locked in the settings panel. They cover `.env*` (except `.env.example`/`.sample`/`.template`), `*.pem`, `*.key`, `*.p12`, `*.pfx`, keystores, SSH keys, `.npmrc`, `.netrc`, `.pgpass`, `.git-credentials`, mnemonic files, `*.secret`, and the legacy `.vscode/hunkwise/` directory.
+2. **ignorePatterns** in settings: custom patterns (default `[".git"]`, plus `".DS_Store"` on macOS).
+3. **`.gitignore`**: when `respectGitignore` is true (the default), hunkwise honours workspace `.gitignore` files, `.gitignore` files in parent directories up to the repository root, and `.git/info/exclude`.
 
 When ignore rules change (`.gitignore` modified, or patterns updated via settings), hunkwise automatically:
 
@@ -122,7 +136,14 @@ When ignore rules change (`.gitignore` modified, or patterns updated via setting
 
 ### State persistence
 
-All baseline data is stored in the git repo and survives VSCode restarts. On reactivation, hunkwise reads baselines from `git ls-tree HEAD` + `git show :path` to restore in-memory state.
+All baseline data is stored in the private store and survives VS Code restarts. On reactivation, hunkwise reads baselines from the index (`git ls-files` + `git cat-file blob :0:<path>`) to restore in-memory state. If the store cannot be read, hunkwise reports an error. It does not treat every file as new.
+
+### Destructive actions
+
+- **Accept All** and **Discard All** ask for confirmation.
+- Discarding a new file moves it to the Trash rather than deleting it.
+- Accept and discard refuse to run on a file with unsaved editor changes.
+- Hunk actions are bound to the hunk's content: if a change is modified after it was displayed, the click does nothing and asks you to review again.
 
 ## Development
 
@@ -133,6 +154,6 @@ npm test                 # run unit tests (node:test runner)
 npm run test:integration # run VSCode integration tests
 ```
 
-Unit tests cover `diffEngine`, `hunkwiseGit`, and `gitignoreManager`. They run with Node's built-in test runner and require no additional dependencies.
+Unit tests cover `diffEngine`, `hunkwiseGit` (including the hardening regressions), `insetHtml`, `ignoreRules` and `trackable`. They run with Node's built-in test runner and require no additional dependencies.
 
 Integration tests run in a real VSCode extension host via `@vscode/test-cli` and cover rename/delete handling, .gitignore sync, file watching, and enable/disable lifecycle.

@@ -8,13 +8,71 @@ import { ReviewPanel } from './reviewPanel';
 import { registerCommands, acceptHunk, discardHunk } from './commands';
 import { DiffCodeLensProvider } from './diffCodeLens';
 import { initLog, log } from './log';
+import { resolveGitLocation } from './ignoreRules';
 
-export async function activate(context: vscode.ExtensionContext): Promise<{ getReviewPanel: () => ReviewPanel | undefined; getStateManager: () => StateManager | undefined; getFileWatcher: () => FileWatcher | undefined }> {
+const LEGACY_WARNED_KEY = 'hunkwise.legacyStoreWarned';
+
+/**
+ * Delete every workspace's stored baselines. Storage dirs are found by scanning VS Code's
+ * workspaceStorage for this extension's folder; only paths of exactly that shape are removed.
+ */
+async function purgeAllStoredBaselines(context: vscode.ExtensionContext, stateManager: StateManager, onStateChanged: () => void): Promise<void> {
+  const choice = await vscode.window.showWarningMessage(
+    'Delete the hunkwise baselines stored for ALL workspaces? Pending reviews are lost and hunkwise is disabled everywhere. Your project files are not touched.',
+    { modal: true },
+    'Delete'
+  );
+  if (choice !== 'Delete') return;
+  if (stateManager.enabled) await stateManager.setEnabled(false);
+  const extDirName = path.basename(context.globalStorageUri.fsPath);
+  // workspaceStorage roots to scan: the one holding this workspace's storage, plus the ones next
+  // to globalStorage (default profile) and next to the User dir (non-default profiles).
+  const roots = new Set<string>();
+  if (context.storageUri) roots.add(path.dirname(path.dirname(context.storageUri.fsPath)));
+  roots.add(path.join(path.dirname(path.dirname(context.globalStorageUri.fsPath)), 'workspaceStorage'));
+  for (let dir = context.globalStorageUri.fsPath; path.dirname(dir) !== dir; dir = path.dirname(dir)) {
+    if (path.basename(dir) === 'User') { roots.add(path.join(dir, 'workspaceStorage')); break; }
+  }
+  const storageDirs: string[] = [];
+  for (const root of roots) {
+    let entries: string[] = [];
+    try { entries = fs.readdirSync(root); } catch { continue; }
+    for (const entry of entries) storageDirs.push(path.join(root, entry, extDirName));
+  }
+  let removed = 0;
+  for (const dir of new Set(storageDirs)) {
+    for (const sub of ['git', 'worktree', 'settings.json']) {
+      const target = path.join(dir, sub);
+      if (!fs.existsSync(target)) continue;
+      try {
+        fs.rmSync(target, { recursive: true, force: true });
+        removed++;
+      } catch (err) {
+        log(`purge: failed to remove ${target}: ${err}`);
+      }
+    }
+  }
+  onStateChanged();
+  void vscode.window.showInformationMessage(`hunkwise: removed ${removed} stored item(s).`);
+}
+
+export async function activate(context: vscode.ExtensionContext): Promise<{ getReviewPanel: () => ReviewPanel | undefined; getStateManager: () => StateManager | undefined; getFileWatcher: () => FileWatcher | undefined } | undefined> {
   initLog();
   const ext = vscode.extensions.getExtension('molon.hunkwise');
   log(`activate v${ext?.packageJSON?.version ?? '?'}`);
-  const stateManager = new StateManager();
+  // Baselines live in VS Code's per-workspace extension storage, outside the workspace, so a
+  // repository (or an agent with workspace write access) cannot plant or read them (audit H-1).
+  const stateManager = new StateManager(context.storageUri?.fsPath);
   stateManager.onRollback = () => onStateChanged();
+
+  const legacyDir = stateManager.legacyWorkspaceDir;
+  if (legacyDir && fs.existsSync(legacyDir) && !context.workspaceState.get<boolean>(LEGACY_WARNED_KEY)) {
+    void context.workspaceState.update(LEGACY_WARNED_KEY, true);
+    void vscode.window.showWarningMessage(
+      `This workspace contains ${path.join('.vscode', 'hunkwise')} (the baseline store used by upstream hunkwise ≤ 0.0.29, or a copy committed to the repository). ` +
+      'This build never reads or runs anything from it. It may still hold copies of old file contents: inspect it and delete it yourself.'
+    );
+  }
 
   // Content provider for showing baselines in diff view
   const baselineChangeEmitter = new vscode.EventEmitter<vscode.Uri>();
@@ -139,10 +197,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<{ getR
   context.subscriptions.push(
     diffCodeLensProvider,
     vscode.languages.registerCodeLensProvider({ scheme: 'file' }, diffCodeLensProvider),
-    vscode.commands.registerCommand('hunkwise.codeLensAcceptHunk', (filePath: string, hId: string) => {
+    vscode.commands.registerCommand('hunkwise.codeLensAcceptHunk', (filePath: unknown, hId: unknown) => {
+      if (typeof filePath !== 'string' || typeof hId !== 'string') return;
       acceptHunk(stateManager, filePath, hId, () => { onStateChanged(); fireBaselineChange(filePath); void closeStaleTabs().catch(err => log(`closeStaleTabs: ${err}`)); }, 'codeLens');
     }),
-    vscode.commands.registerCommand('hunkwise.codeLensDiscardHunk', (filePath: string, hId: string) => {
+    vscode.commands.registerCommand('hunkwise.codeLensDiscardHunk', (filePath: unknown, hId: unknown) => {
+      if (typeof filePath !== 'string' || typeof hId !== 'string') return;
       discardHunk(stateManager, fileWatcher, filePath, hId, () => { onStateChanged(); void closeStaleTabs().catch(err => log(`closeStaleTabs: ${err}`)); }, 'codeLens');
     }),
   );
@@ -151,6 +211,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<{ getR
     vscode.commands.registerCommand('hunkwise.openSettings', () => {
       reviewPanel?.openSettings();
     }),
+    vscode.commands.registerCommand('hunkwise.purgeStoredBaselines', () =>
+      purgeAllStoredBaselines(context, stateManager, onStateChanged)
+    ),
     vscode.commands.registerCommand('hunkwise.refresh', async () => {
       if (!stateManager.enabled) return;
       reviewPanel?.setLoading(true);
@@ -187,8 +250,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<{ getR
     onStateChanged();
   }
 
-  // ── Watch .vscode/hunkwise/git/ for deletion ────────────────────────────────
-  // Detects: git dir deleted → reset to disabled; settings.json changed → reload patterns.
+  // ── Watch the storage dir's git/ for deletion ──────────────────────────────
+  // Detects: git dir deleted → reset to disabled (with a warning); settings.json changed → reload patterns.
   const hunkwiseDir = stateManager.dir;
   if (hunkwiseDir) {
     const gitDir = path.join(hunkwiseDir, 'git');
@@ -213,8 +276,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<{ getR
         log('git dir deleted externally — resetting to disabled');
         settingsWatcher?.close();
         settingsWatcher = undefined;
+        const pending = stateManager.getAllFiles().size;
         stateManager.resetToDisabled();
         onStateChanged();
+        // Upstream reset silently, so deleting the store made pending changes vanish (audit M-4).
+        void vscode.window.showWarningMessage(
+          `hunkwise: the baseline store was deleted outside hunkwise, so hunkwise has been disabled.` +
+          (pending > 0 ? ` ${pending} file(s) were awaiting review; inspect them with your own version control.` : '')
+        );
       } else if (gitExists && stateManager.enabled && !settingsWatcher) {
         startSettingsWatch();
       }
@@ -244,7 +313,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<{ getR
   // find 0 hunks, and be harmless no-ops.
   const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
   if (workspaceRoot) {
-    const gitHeadPath = path.join(workspaceRoot, '.git', 'HEAD');
+    // Resolve the per-worktree git dir so linked worktrees and submodules (where .git is a file) work
+    const gitLocation = resolveGitLocation(workspaceRoot);
+    const gitHeadPath = gitLocation ? path.join(gitLocation.gitDir, 'HEAD') : path.join(workspaceRoot, '.git', 'HEAD');
     let lastHead: string | undefined;
     try { lastHead = fs.readFileSync(gitHeadPath, 'utf-8').trim(); } catch { /* no .git */ }
 
@@ -267,7 +338,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<{ getR
               log(`branch switched → suppressing file watcher and clearing hunks`);
               fileWatcher.suppressAll();
               stateManager.clearHunksOnBranchSwitch(
-                (fp, isDir) => fileWatcher.shouldIgnore(fp, isDir)
+                (fp, isDir) => fileWatcher.shouldIgnore(fp, isDir),
+                /* keepPending */ true
               ).then(() => {
                 fileWatcher.resumeAll();
                 onStateChanged();
@@ -293,6 +365,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<{ getR
   activeReviewPanel = reviewPanel;
   activeFileWatcher = fileWatcher;
 
+  // The state manager holds every baseline; expose it only to the integration tests, not to
+  // every other installed extension (audit I-4).
+  if (context.extensionMode !== vscode.ExtensionMode.Test) return undefined;
   return { getReviewPanel, getStateManager, getFileWatcher };
 }
 

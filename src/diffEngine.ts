@@ -1,4 +1,5 @@
 import * as Diff from 'diff';
+import { createHash } from 'crypto';
 
 export interface ParsedHunk {
   oldStart: number;
@@ -9,10 +10,16 @@ export interface ParsedHunk {
   addedContent: string[];    // lines in current content that were added
 }
 
-// Stable id derived from hunk position — same hunk always gets the same id
-// within a single review session (no random component needed).
+// Stable id derived from hunk position AND content. Accept/discard re-resolve the id against the
+// current text at click time; binding the content means a hunk that changed after it was
+// displayed (e.g. an agent wrote again) no longer matches, so unseen content is never accepted
+// (audit L-1: upstream ids were position-only).
 export function hunkId(hunk: ParsedHunk): string {
-  return `${hunk.newStart}:${hunk.newLines}:${hunk.oldStart}:${hunk.oldLines}`;
+  const digest = createHash('sha256')
+    .update(JSON.stringify([hunk.removedContent, hunk.addedContent]))
+    .digest('hex')
+    .slice(0, 16);
+  return `${hunk.newStart}:${hunk.newLines}:${hunk.oldStart}:${hunk.oldLines}:${digest}`;
 }
 
 export function computeHunks(baseline: string | null, current: string): ParsedHunk[] {

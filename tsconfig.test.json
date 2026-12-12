@@ -13,8 +13,10 @@
     "src/test/**/*.ts",
     "src/diffEngine.ts",
     "src/hunkwiseGit.ts",
-    "src/gitignoreManager.ts",
-    "src/pathNormalize.ts"
+    "src/pathNormalize.ts",
+    "src/insetHtml.ts",
+    "src/ignoreRules.ts",
+    "src/trackable.ts"
   ],
   "exclude": [
     "node_modules",

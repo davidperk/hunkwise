@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 
 export function getWorkspaceRoot(): string {
   const folders = vscode.workspace.workspaceFolders;
@@ -9,23 +9,45 @@ export function getWorkspaceRoot(): string {
   return folders[0].uri.fsPath;
 }
 
-export function hunkwiseGitEnv(root: string): NodeJS.ProcessEnv {
+/** The baseline store: VS Code's per-workspace extension storage (never inside the workspace). */
+export function storeDir(): string {
+  const dir = getStateManager()?.dir;
+  if (!dir) throw new Error('hunkwise storage dir unavailable');
+  return dir;
+}
+
+/** Working directory for test-side git commands: the store's always-empty work tree. */
+export function hunkwiseGitCwd(): string {
+  const dir = path.join(storeDir(), 'worktree');
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+/** Same isolation the extension uses: no global/system config, no hooks, empty work tree. */
+export function hunkwiseGitEnv(_root?: string): NodeJS.ProcessEnv {
   return {
-    ...process.env,
-    GIT_DIR: path.join(root, '.vscode', 'hunkwise', 'git'),
-    GIT_WORK_TREE: root,
+    PATH: process.env.PATH,
+    HOME: storeDir(),
+    GIT_DIR: path.join(storeDir(), 'git'),
+    GIT_WORK_TREE: path.join(storeDir(), 'worktree'),
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
+    GIT_LITERAL_PATHSPECS: '1',
     GIT_TERMINAL_PROMPT: '0',
+    // Lets process-trace analysis tell test-helper git calls apart from the extension's own
+    HUNKWISE_TEST_HELPER: '1',
   };
 }
 
+/** Workspace-relative paths with a baseline (the store's index is the source of truth). */
 export function gitListTracked(root: string): string[] {
   try {
-    const out = execSync('git -c core.quotepath=false ls-tree HEAD --name-only -r', {
-      cwd: root,
+    const out = execFileSync('git', ['-c', 'core.fsmonitor=false', 'ls-files', '-z'], {
+      cwd: hunkwiseGitCwd(),
       env: hunkwiseGitEnv(root),
       encoding: 'utf-8',
     });
-    return out.split('\n').map(l => l.trim()).filter(Boolean);
+    return out.split('\0').filter(Boolean);
   } catch {
     return [];
   }
@@ -33,8 +55,8 @@ export function gitListTracked(root: string): string[] {
 
 export function gitGetBaseline(root: string, relPath: string): string | undefined {
   try {
-    return execSync(`git show ":${relPath}"`, {
-      cwd: root,
+    return execFileSync('git', ['-c', 'core.fsmonitor=false', 'cat-file', 'blob', `:0:${relPath}`], {
+      cwd: hunkwiseGitCwd(),
       env: hunkwiseGitEnv(root),
       encoding: 'utf-8',
     });
@@ -58,8 +80,7 @@ export async function waitForCondition(fn: () => boolean, timeoutMs = 5000, inte
 
 export async function enableHunkwise(): Promise<void> {
   await vscode.commands.executeCommand('hunkwise.enable');
-  const root = getWorkspaceRoot();
-  const gitDir = path.join(root, '.vscode', 'hunkwise', 'git');
+  const gitDir = path.join(storeDir(), 'git');
   await waitForCondition(() => fs.existsSync(gitDir));
   await sleep(200);
 }
@@ -94,15 +115,33 @@ export async function deleteFileViaVSCode(uri: vscode.Uri): Promise<void> {
   if (!success) throw new Error(`Failed to delete ${uri.fsPath}`);
 }
 
+/** Default settings, as a fresh install has them (mirrors DEFAULT_SETTINGS in hunkwiseGit.ts). */
+function resetSettings(sm: any): void {
+  if (!sm) return;
+  sm.setIgnorePatterns(process.platform === 'darwin' ? ['.git', '.DS_Store'] : ['.git']);
+  sm.setRespectGitignore(true);
+  sm.setClearOnBranchSwitch(false);
+  sm.setQuoteRotationInterval(30);
+  sm.setUseDiffEditor(false);
+  sm.setShowInlineDecorations(true);
+}
+
 export function cleanWorkspace(): void {
+  // Settings live in memory too and are written back on the next enable: reset them so one
+  // suite's settings never leak into the next (they would, even with settings.json deleted)
+  resetSettings(getStateManager());
   const root = getWorkspaceRoot();
   for (const entry of fs.readdirSync(root)) {
     if (entry === '.vscode' || entry === '.gitkeep') continue;
     fs.rmSync(path.join(root, entry), { recursive: true, force: true });
   }
-  const hunkwiseDir = path.join(root, '.vscode', 'hunkwise');
-  if (fs.existsSync(hunkwiseDir)) {
-    fs.rmSync(hunkwiseDir, { recursive: true, force: true });
+  // Reset the store (outside the workspace) and any legacy in-workspace store
+  const dir = getStateManager()?.dir as string | undefined;
+  for (const target of [
+    ...(dir ? [path.join(dir, 'git'), path.join(dir, 'worktree'), path.join(dir, 'settings.json')] : []),
+    path.join(root, '.vscode', 'hunkwise'),
+  ]) {
+    fs.rmSync(target, { recursive: true, force: true });
   }
 }
 

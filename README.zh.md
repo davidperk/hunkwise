@@ -30,7 +30,7 @@ hunkwise 使用了 [VSCode 提案 API](https://code.visualstudio.com/api/advance
 
 直接告诉你的 AI 工具：
 
-> Run this skill: <https://github.com/molon/hunkwise/blob/main/skills/install-hunkwise/SKILL.md>
+> **注意：** 这是 hunkwise 0.0.29 的安全加固分支。本中文文档中关于存储位置（`.vscode/hunkwise/`）、自动修改 `.gitignore` 和安装方式的描述仅适用于上游版本；加固版本的行为以英文 [README.md](README.md) 和 [SECURITY-HARDENING.md](SECURITY-HARDENING.md) 为准。安装步骤见 [skills/install-hunkwise/SKILL.md](skills/install-hunkwise/SKILL.md)。
 
 ## 使用方法
 

@@ -3,9 +3,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import assert from 'assert';
 import {
-  getWorkspaceRoot, gitListTracked, gitGetBaseline,
-  sleep, waitForCondition, enableHunkwise, disableHunkwise,
-  writeFileExternally, cleanWorkspace,
+  getWorkspaceRoot, gitListTracked, gitGetBaseline, sleep, waitForCondition, enableHunkwise, disableHunkwise, writeFileExternally, cleanWorkspace, storeDir,
 } from './helpers';
 
 // ── Test suite ────────────────────────────────────────────────────────────────
@@ -24,7 +22,7 @@ suite('hunkwise lifecycle integration', function () {
 
   test('enable creates hunkwise git directory and settings', async () => {
     const root = getWorkspaceRoot();
-    const hunkwiseDir = path.join(root, '.vscode', 'hunkwise');
+    const hunkwiseDir = storeDir();
     const gitDir = path.join(hunkwiseDir, 'git');
     const settingsPath = path.join(hunkwiseDir, 'settings.json');
 
@@ -43,7 +41,7 @@ suite('hunkwise lifecycle integration', function () {
 
   test('disable removes git directory but preserves settings', async () => {
     const root = getWorkspaceRoot();
-    const hunkwiseDir = path.join(root, '.vscode', 'hunkwise');
+    const hunkwiseDir = storeDir();
     const gitDir = path.join(hunkwiseDir, 'git');
     const settingsPath = path.join(hunkwiseDir, 'settings.json');
 
@@ -77,27 +75,46 @@ suite('hunkwise lifecycle integration', function () {
     assert.strictEqual(baseline, 'cycle content\n', 'Baseline should match file content after re-enable');
   });
 
-  test('.gitignore is auto-created/updated with hunkwise entry on enable', async () => {
+  test('enable stores baselines outside the workspace and does not modify it', async () => {
     const root = getWorkspaceRoot();
-    const gitignorePath = path.join(root, '.gitignore');
-
-    // No .gitignore initially
-    assert.ok(!fs.existsSync(gitignorePath), '.gitignore should not exist initially');
+    writeFileExternally(path.join(root, 'outside.txt'), 'x\n');
 
     await enableHunkwise();
+    await waitForCondition(() => gitListTracked(root).includes('outside.txt'), 5000);
 
-    // upsertGitignore should have created .gitignore with hunkwise entry
-    if (fs.existsSync(gitignorePath)) {
-      const content = fs.readFileSync(gitignorePath, 'utf-8');
-      assert.ok(content.includes('.vscode/hunkwise'), '.gitignore should contain hunkwise entry');
+    const rel = path.relative(root, storeDir());
+    assert.ok(rel.startsWith('..') || path.isAbsolute(rel), `store must be outside the workspace (got ${storeDir()})`);
+    assert.ok(!fs.existsSync(path.join(root, '.gitignore')), '.gitignore must not be created');
+    assert.ok(!fs.existsSync(path.join(root, '.vscode', 'hunkwise')), 'no in-workspace store');
+  });
+
+  test('a .vscode/hunkwise store planted in the workspace is never executed (audit H-1)', async function () {
+    if (process.platform === 'win32') this.skip();
+    const root = getWorkspaceRoot();
+    const planted = path.join(root, '.vscode', 'hunkwise', 'git');
+    const marker = path.join(root, 'PWNED');
+    fs.mkdirSync(path.join(planted, 'hooks'), { recursive: true });
+    const script = `#!/bin/sh\necho "$0" >> "${marker}"\n`;
+    for (const hook of ['pre-commit', 'post-commit', 'post-index-change']) {
+      fs.writeFileSync(path.join(planted, 'hooks', hook), script, { mode: 0o755 });
     }
-    // Note: if .gitignore wasn't created, that's also acceptable
-    // (upsertGitignore is non-fatal)
+    fs.writeFileSync(path.join(planted, 'fsmonitor.sh'), script, { mode: 0o755 });
+    fs.writeFileSync(path.join(planted, 'HEAD'), 'ref: refs/heads/main\n');
+    fs.writeFileSync(path.join(planted, 'config'), `[core]\n\tfsmonitor = ${path.join(planted, 'fsmonitor.sh')}\n`);
+
+    writeFileExternally(path.join(root, 'victim.txt'), 'v1\n');
+    await enableHunkwise();
+    await waitForCondition(() => gitListTracked(root).includes('victim.txt'), 5000);
+    writeFileExternally(path.join(root, 'victim.txt'), 'v2\n');
+    await sleep(1500);
+
+    assert.ok(!fs.existsSync(marker), 'planted hooks/fsmonitor must not run');
+    assert.ok(!gitListTracked(root).some(f => f.startsWith('.vscode/hunkwise')), 'planted store must not be tracked');
   });
 
   test('setIgnorePatterns persists to settings.json', async () => {
     const root = getWorkspaceRoot();
-    const settingsPath = path.join(root, '.vscode', 'hunkwise', 'settings.json');
+    const settingsPath = path.join(storeDir(), 'settings.json');
 
     await enableHunkwise();
 
@@ -110,7 +127,7 @@ suite('hunkwise lifecycle integration', function () {
 
   test('setRespectGitignore persists to settings.json', async () => {
     const root = getWorkspaceRoot();
-    const settingsPath = path.join(root, '.vscode', 'hunkwise', 'settings.json');
+    const settingsPath = path.join(storeDir(), 'settings.json');
 
     await enableHunkwise();
 
@@ -123,7 +140,7 @@ suite('hunkwise lifecycle integration', function () {
 
   test('setClearOnBranchSwitch persists to settings.json', async () => {
     const root = getWorkspaceRoot();
-    const settingsPath = path.join(root, '.vscode', 'hunkwise', 'settings.json');
+    const settingsPath = path.join(storeDir(), 'settings.json');
 
     await enableHunkwise();
 

@@ -4,9 +4,7 @@ import * as path from 'path';
 import assert from 'assert';
 import { execSync } from 'child_process';
 import {
-  getWorkspaceRoot, hunkwiseGitEnv, gitListTracked, gitGetBaseline,
-  sleep, waitForCondition, enableHunkwise, disableHunkwise,
-  writeFileExternally, cleanWorkspace, getReviewPanel, getStateManager,
+  getWorkspaceRoot, hunkwiseGitEnv, gitListTracked, gitGetBaseline, sleep, waitForCondition, enableHunkwise, disableHunkwise, writeFileExternally, cleanWorkspace, getReviewPanel, getStateManager, storeDir, hunkwiseGitCwd,
 } from './helpers';
 
 // ── Test suite ────────────────────────────────────────────────────────────────
@@ -70,12 +68,11 @@ suite('hunkwise startup & loading integration', function () {
     // Inject stale file directly into git index (simulating leftover from previous session)
     const env = hunkwiseGitEnv(root);
     const hash = execSync('git hash-object -w --stdin', {
-      cwd: root, env, encoding: 'utf-8', input: 'stale\n',
+      cwd: hunkwiseGitCwd(), env, encoding: 'utf-8', input: 'stale\n',
     }).trim();
     execSync(`git update-index --add --cacheinfo 100644,${hash},ignored-dir/stale.txt`, {
-      cwd: root, env,
+      cwd: hunkwiseGitCwd(), env,
     });
-    execSync('git commit --amend --no-edit --allow-empty', { cwd: root, env });
 
     // Confirm stale file is in git
     tracked = gitListTracked(root);
@@ -119,7 +116,7 @@ suite('hunkwise startup & loading integration', function () {
     // simulating files tracked before a directory was added to .gitignore.
     const env = hunkwiseGitEnv(root);
     const hash = execSync('git hash-object -w --stdin', {
-      cwd: root, env, encoding: 'utf-8', input: 'stale content\n',
+      cwd: hunkwiseGitCwd(), env, encoding: 'utf-8', input: 'stale content\n',
     }).trim();
 
     // Build a single update-index call with all 500 files for fast injection
@@ -127,8 +124,7 @@ suite('hunkwise startup & loading integration', function () {
     for (let i = 0; i < 500; i++) {
       cacheArgs.push('--add', '--cacheinfo', `100644,${hash},bulk-dir/file-${i}.txt`);
     }
-    execSync(`git update-index ${cacheArgs.join(' ')}`, { cwd: root, env });
-    execSync('git commit --amend --no-edit --allow-empty', { cwd: root, env });
+    execSync(`git update-index ${cacheArgs.join(' ')}`, { cwd: hunkwiseGitCwd(), env });
 
     // Confirm stale files are in git
     let tracked = gitListTracked(root);
@@ -201,7 +197,7 @@ suite('hunkwise startup & loading integration', function () {
 
   test('corrupted git dir (HEAD missing) is re-initialized on enable', async () => {
     const root = getWorkspaceRoot();
-    const hunkwiseDir = path.join(root, '.vscode', 'hunkwise');
+    const hunkwiseDir = storeDir();
     const gitDir = path.join(hunkwiseDir, 'git');
 
     // Create a file and enable hunkwise normally
@@ -245,7 +241,7 @@ suite('hunkwise startup & loading integration', function () {
     await waitForCondition(() => gitListTracked(root).includes('test.txt'), 5000);
 
     // Corrupt the hunkwise git index to force syncIgnoreState to potentially fail
-    const gitIndexPath = path.join(root, '.vscode', 'hunkwise', 'git', 'index');
+    const gitIndexPath = path.join(storeDir(), 'git', 'index');
     if (fs.existsSync(gitIndexPath)) {
       // Write garbage to the index file
       fs.writeFileSync(gitIndexPath, 'corrupted-data');

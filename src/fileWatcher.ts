@@ -8,6 +8,8 @@ import { StateManager } from './stateManager';
 import { computeHunks } from './diffEngine';
 import { log } from './log';
 import { normalizePath } from './pathNormalize';
+import { PROTECTED_IGNORE_PATTERNS, collectExternalIgnoreRules } from './ignoreRules';
+import { readTrackable } from './trackable';
 
 // Transform gitignore rules from a sub-directory so they work in a single
 // root-level matcher. Adds the directory's relative path as prefix, handling
@@ -48,6 +50,32 @@ export class FileWatcher {
   private onIgnoreRulesChanged: (() => void) | undefined;
   // Compiled ignore instance from workspace .gitignore
   private gitignoreMatcher: Ignore = ignoreLib();
+  // Secret-file patterns and the legacy store: always ignored, whatever the settings say
+  private readonly protectedMatcher: Ignore = ignoreLib().add([...PROTECTED_IGNORE_PATTERNS]);
+  private unreviewableWarned = new Map<string, number>();
+
+  /**
+   * A change hunkwise cannot show as hunks (the file became a symlink, binary or larger than
+   * 5 MB). Never store it; tell the user instead of dropping the change silently.
+   */
+  private async warnUnreviewable(filePath: string, created: boolean): Promise<void> {
+    let kind: string;
+    try {
+      const st = await fs.promises.lstat(filePath);
+      kind = st.isSymbolicLink() ? 'a symbolic link' : st.isFile() ? 'binary or larger than 5 MB' : '';
+    } catch {
+      return; // gone or unreadable
+    }
+    if (!kind || (created && kind !== 'a symbolic link')) return; // new binaries are routine noise
+    const last = this.unreviewableWarned.get(filePath) ?? 0;
+    if (Date.now() - last < 5 * 60_000) return;
+    this.unreviewableWarned.set(filePath, Date.now());
+    const rel = vscode.workspace.asRelativePath(filePath, false);
+    log(`unreviewable ${created ? 'create' : 'change'}: ${rel} is ${kind}`);
+    void vscode.window.showWarningMessage(
+      `hunkwise: ${rel} was ${created ? 'created as' : 'changed to'} ${kind}. hunkwise cannot show this change as hunks; review it with your own version control.`
+    );
+  }
   // When true, all file-system events are suppressed (used during branch switch)
   private _suppressed: boolean = false;
 
@@ -136,9 +164,15 @@ export class FileWatcher {
     // Load global gitignore (core.excludesfile or default ~/.config/git/ignore)
     try {
       const { execFileSync } = require('child_process');
-      const globalPath = (execFileSync('git', ['config', '--global', 'core.excludesfile'], {
+      // Read-only lookup of the user's own global setting. Run outside any repository (temp dir,
+      // repository variables cleared) so no project's git config is consulted.
+      const lookupEnv = { ...process.env };
+      for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT']) delete lookupEnv[k];
+      const globalPath = (execFileSync('git', ['-c', 'core.fsmonitor=false', 'config', '--global', 'core.excludesfile'], {
         encoding: 'utf-8',
         timeout: 3000,
+        cwd: require('os').tmpdir(),
+        env: lookupEnv,
       }) as string).trim();
       if (globalPath) {
         const resolved = globalPath.startsWith('~')
@@ -154,6 +188,12 @@ export class FileWatcher {
         const defaultPath = path.join(require('os').homedir(), '.config', 'git', 'ignore');
         this.gitignoreMatcher.add(fs.readFileSync(defaultPath, 'utf-8'));
       } catch { /* no global gitignore */ }
+    }
+
+    // Rules that apply from outside the workspace: .git/info/exclude and .gitignore files in
+    // ancestor directories up to the repository root (upstream read neither).
+    for (const rules of collectExternalIgnoreRules(rootPath)) {
+      this.gitignoreMatcher.add(rules);
     }
 
     // Collect all .gitignore files recursively from workspace root.
@@ -214,12 +254,17 @@ export class FileWatcher {
   shouldIgnore(filePath: string, isDirectory?: boolean): boolean {
     if (!filePath) return false;
 
-    const hunkwiseDir = this.stateManager.dir;
-    if (hunkwiseDir && filePath.startsWith(hunkwiseDir + path.sep)) return true;
-    if (hunkwiseDir && filePath === hunkwiseDir) return true;
+    for (const dir of [this.stateManager.dir, this.stateManager.legacyWorkspaceDir]) {
+      if (dir && (filePath === dir || filePath.startsWith(dir + path.sep))) return true;
+    }
 
     const rootPath = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
     if (!rootPath) return false;
+
+    // Only the first workspace folder is tracked. Anything outside it (other folders of a
+    // multi-root workspace, stray events) is ignored rather than recorded with a "../" path.
+    const contained = path.relative(normalizePath(rootPath), normalizePath(filePath));
+    if (contained === '..' || contained.startsWith('..' + path.sep) || path.isAbsolute(contained)) return true;
 
     let relPath = '';
     try {
@@ -245,6 +290,8 @@ export class FileWatcher {
     // returns false even though the pattern is meant to ignore that directory.
     if (isDirectory) relPath += '/';
 
+    if (this.protectedMatcher.ignores(relPath)) return true;
+
     const userMatcher = ignoreLib().add(this.stateManager.ignorePatterns);
     if (userMatcher.ignores(relPath)) return true;
 
@@ -260,6 +307,9 @@ export class FileWatcher {
     if (!this.stateManager.enabled) return;
     if (this.shouldIgnore(filePath)) return;
     if (this.selfEditFiles.has(filePath)) return;
+    // Wait out an in-progress enable/sync: until its snapshot lands, an existing file looks new
+    await this.stateManager.whenSettled();
+    if (this._suppressed || !this.stateManager.enabled) return;
 
     const fileState = this.stateManager.getFile(filePath);
     log(`onDiskCreate(${basename}): fileState=${fileState ? `{status:${fileState.status}, baseline.len:${fileState.baseline?.length ?? 'null'}}` : 'undefined'}`);
@@ -281,11 +331,11 @@ export class FileWatcher {
     const git = this.stateManager.git;
     if (!git) { log(`onDiskCreate(${basename}): no git, skip`); return; }
 
-    let diskContent: string;
-    try {
-      diskContent = await fs.promises.readFile(filePath, 'utf-8');
-    } catch {
-      log(`onDiskCreate(${basename}): read failed, skip`);
+    // Binary, oversized, symlinked and unreadable files are not tracked
+    const diskContent = await readTrackable(filePath);
+    if (diskContent === undefined) {
+      log(`onDiskCreate(${basename}): not trackable (binary, >5 MB, symlink or unreadable), skip`);
+      await this.warnUnreviewable(filePath, true);
       return;
     }
 
@@ -321,6 +371,9 @@ export class FileWatcher {
     const basename = path.basename(filePath);
     if (this.shouldIgnore(filePath)) return;
     if (this.selfEditFiles.has(filePath)) return;
+    // Wait out an in-progress enable/sync: until its snapshot lands, an existing file looks new
+    await this.stateManager.whenSettled();
+    if (this._suppressed || !this.stateManager.enabled) return;
 
     const fileState = this.stateManager.getFile(filePath);
     const git = this.stateManager.git;
@@ -411,11 +464,17 @@ export class FileWatcher {
 
     if (this.shouldIgnore(filePath)) return;
     if (this.selfEditFiles.has(filePath)) return;
+    // Wait out an in-progress enable/sync: until its snapshot lands, an existing file looks new
+    await this.stateManager.whenSettled();
+    if (this._suppressed || !this.stateManager.enabled) return;
 
-    let diskContent: string;
-    try {
-      diskContent = await fs.promises.readFile(filePath, 'utf-8');
-    } catch {
+    // Binary, oversized, symlinked and unreadable files are not tracked. If a file that has a
+    // baseline turns into one, warn rather than letting the change pass unseen.
+    const diskContent = await readTrackable(filePath);
+    if (diskContent === undefined) {
+      const tracked = this.stateManager.getFile(filePath) !== undefined
+        || (await this.stateManager.git?.getBaseline(filePath)) !== undefined;
+      if (tracked) await this.warnUnreviewable(filePath, false);
       return;
     }
 

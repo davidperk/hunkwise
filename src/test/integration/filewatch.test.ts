@@ -3,9 +3,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import assert from 'assert';
 import {
-  getWorkspaceRoot, gitListTracked, gitGetBaseline,
-  sleep, waitForCondition, enableHunkwise, disableHunkwise,
-  writeFileExternally, cleanWorkspace, getStateManager,
+  getWorkspaceRoot, gitListTracked, gitGetBaseline, sleep, waitForCondition, enableHunkwise, disableHunkwise, writeFileExternally, cleanWorkspace, getStateManager, storeDir,
 } from './helpers';
 
 // ── Test suite ────────────────────────────────────────────────────────────────
@@ -52,7 +50,7 @@ suite('hunkwise file watcher integration', function () {
     writeFileExternally(path.join(root, 'file.txt'), 'hello\n');
     await enableHunkwise();
 
-    const gitDir = path.join(root, '.vscode', 'hunkwise', 'git');
+    const gitDir = path.join(storeDir(), 'git');
     await waitForCondition(() => fs.existsSync(gitDir), 5000);
 
     await disableHunkwise();
@@ -214,32 +212,48 @@ suite('hunkwise file watcher integration', function () {
     assert.strictEqual(fileState?.baseline, null, 'New file should still have null baseline after refresh');
   });
 
-  test('refresh preserves binary files detected by FileWatcher as new', async () => {
+  test('files written just before Enable are not mistaken for new files', async () => {
+    // Their create events can arrive while the initial snapshot is still running. Before the
+    // fix such a file had no baseline yet, was reviewed as NEW, and Discard would trash it.
+    const root = getWorkspaceRoot();
+    const files: string[] = [];
+    for (let i = 0; i < 20; i++) {
+      const f = path.join(root, `pre-enable-${i}.txt`);
+      fs.writeFileSync(f, `existing ${i}\n`);
+      files.push(f);
+    }
+    await enableHunkwise();
+    await sleep(2000);
+
+    const sm = getStateManager();
+    for (const f of files) {
+      const st = sm.getFile(f);
+      assert.ok(!(st?.status === 'reviewing' && st.baseline === null), `${path.basename(f)} was classified as a new file`);
+    }
+    const tracked = gitListTracked(root);
+    for (const f of files) {
+      assert.ok(tracked.includes(path.basename(f)), `${path.basename(f)} should have a baseline`);
+    }
+  });
+
+  test('binary files are never tracked, not even after refresh (audit L-3)', async () => {
     const root = getWorkspaceRoot();
     await enableHunkwise();
 
     // Create a binary file externally (e.g. .xlsx dragged from Finder)
     const binaryFile = path.join(root, 'report.xlsx');
-    const binaryContent = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0x00, 0x08, 0x00]);
-    fs.writeFileSync(binaryFile, binaryContent);
+    fs.writeFileSync(binaryFile, Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0x00, 0x08, 0x00]));
 
     const sm = getStateManager();
     assert.ok(sm, 'StateManager should be available');
 
-    // Wait for FileWatcher to detect and enter reviewing with null baseline
-    await waitForCondition(() => {
-      const f = sm.getFile(binaryFile);
-      return f?.status === 'reviewing' && f?.baseline === null;
-    }, 8000);
+    // Upstream reviewed binaries as new files and restored them lossily. They are skipped now.
+    await sleep(2000);
+    assert.strictEqual(sm.getFile(binaryFile), undefined, 'Binary file must not enter review');
 
-    // Execute refresh
     await vscode.commands.executeCommand('hunkwise.refresh');
-
-    // Binary file should STILL be in state — consistent with onDiskCreate behavior
-    const fileState = sm.getFile(binaryFile);
-    assert.ok(fileState, 'Binary file should still exist in state after refresh');
-    assert.strictEqual(fileState?.status, 'reviewing', 'Binary file should still be reviewing');
-    assert.strictEqual(fileState?.baseline, null, 'Binary file should still have null baseline');
+    assert.strictEqual(sm.getFile(binaryFile), undefined, 'Binary file must not be tracked after refresh');
+    assert.ok(!gitListTracked(root).includes('report.xlsx'), 'Binary file must not be stored');
   });
 
   test('externally created empty files enter reviewing with null baseline', async () => {

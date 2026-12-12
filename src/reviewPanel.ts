@@ -5,6 +5,7 @@ import { StateManager } from './stateManager';
 import { FileWatcher } from './fileWatcher';
 import { computeHunks, hunkId } from './diffEngine';
 import { log } from './log';
+import { PROTECTED_IGNORE_PATTERNS } from './ignoreRules';
 
 import {
   acceptAllFiles,
@@ -18,6 +19,7 @@ import {
 interface PanelState {
   enabled: boolean;
   ignorePatterns: string[];
+  protectedPatterns: readonly string[];
   respectGitignore: boolean;
   clearOnBranchSwitch: boolean;
   quoteRotationInterval: number;
@@ -172,6 +174,7 @@ export class ReviewPanel implements vscode.WebviewViewProvider {
     return {
       enabled: this.stateManager.enabled,
       ignorePatterns: this.stateManager.ignorePatterns,
+      protectedPatterns: PROTECTED_IGNORE_PATTERNS,
       respectGitignore: this.stateManager.respectGitignore,
       clearOnBranchSwitch: this.stateManager.clearOnBranchSwitch,
       quoteRotationInterval: this.stateManager.quoteRotationInterval,
@@ -184,13 +187,45 @@ export class ReviewPanel implements vscode.WebviewViewProvider {
     };
   }
 
-  private async handleMessage(msg: {
-    command: string;
-    filePath?: string;
-    hunkId?: string;
-    folders?: string[];
-    value?: boolean;
-  }): Promise<void> {
+  /** Files awaiting review, as the panel lists them. */
+  private pendingFiles(): string[] {
+    return this.buildPanelState().files.map(f => f.filePath);
+  }
+
+  /**
+   * Bulk actions apply to every pending file, so ask first (audit M-3: upstream ran them on a
+   * single click). Returns the files the user confirmed, captured before the dialog opened so a
+   * file that arrives while it is open is not swept in.
+   */
+  private async confirmBulk(kind: 'accept' | 'discard'): Promise<string[] | undefined> {
+    const files = this.pendingFiles();
+    if (files.length === 0) return undefined;
+    const newCount = files.filter(fp => this.stateManager.getFile(fp)?.baseline === null).length;
+    const detail = kind === 'accept'
+      ? `The current contents of ${files.length} file(s) become the new baselines. Changes you have not looked at will no longer be shown for review.`
+      : `${files.length} file(s) are restored to their baselines.` + (newCount > 0 ? ` ${newCount} new file(s) are moved to the Trash.` : '');
+    const action = kind === 'accept' ? 'Accept All' : 'Discard All';
+    const choice = await vscode.window.showWarningMessage(`${action} — ${files.length} file(s)?`, { modal: true, detail }, action);
+    return choice === action ? files : undefined;
+  }
+
+  private async handleMessage(raw: unknown): Promise<void> {
+    if (!raw || typeof raw !== 'object') return;
+    const m = raw as Record<string, unknown>;
+    if (typeof m.command !== 'string') return;
+    // Type-check every field; a file must be one hunkwise is tracking (panel messages can only
+    // ever name files the panel was given).
+    const msg = {
+      command: m.command,
+      filePath: typeof m.filePath === 'string' && this.stateManager.getFile(m.filePath) ? m.filePath : undefined,
+      hunkId: typeof m.hunkId === 'string' ? m.hunkId : undefined,
+      folders: Array.isArray(m.folders) && m.folders.every(f => typeof f === 'string') ? m.folders as string[] : undefined,
+      value: m.value as boolean | number | undefined,
+    };
+    if (typeof m.filePath === 'string' && !msg.filePath) {
+      log(`panel: ignoring '${msg.command}' for an untracked path`);
+      return;
+    }
     switch (msg.command) {
       case 'enable':
         await vscode.commands.executeCommand('hunkwise.enable');
@@ -204,12 +239,12 @@ export class ReviewPanel implements vscode.WebviewViewProvider {
         }
         break;
       case 'setRespectGitignore':
-        if (msg.value !== undefined) {
+        if (typeof msg.value === 'boolean') {
           await vscode.commands.executeCommand('hunkwise.setRespectGitignore', msg.value);
         }
         break;
       case 'setClearOnBranchSwitch':
-        if (msg.value !== undefined) {
+        if (typeof msg.value === 'boolean') {
           this.stateManager.setClearOnBranchSwitch(msg.value);
         }
         break;
@@ -221,12 +256,16 @@ export class ReviewPanel implements vscode.WebviewViewProvider {
         }
         break;
       }
-      case 'acceptAll':
-        await acceptAllFiles(this.stateManager, this.onStateChanged);
+      case 'acceptAll': {
+        const files = await this.confirmBulk('accept');
+        if (files) await acceptAllFiles(this.stateManager, this.onStateChanged, files);
         break;
-      case 'discardAll':
-        await discardAllFiles(this.stateManager, this.fileWatcher, this.onStateChanged);
+      }
+      case 'discardAll': {
+        const files = await this.confirmBulk('discard');
+        if (files) await discardAllFiles(this.stateManager, this.fileWatcher, this.onStateChanged, files);
         break;
+      }
       case 'acceptFile':
         if (msg.filePath) {
           acceptFileByPath(this.stateManager, msg.filePath, () => {
@@ -237,10 +276,15 @@ export class ReviewPanel implements vscode.WebviewViewProvider {
         break;
       case 'discardFile':
         if (msg.filePath) {
-          await discardFileByPath(this.stateManager, this.fileWatcher, msg.filePath, () => {
-            this.onStateChanged();
-            void this.onAfterHunkAction?.().catch(err => log(`onAfterHunkAction: ${err}`));
-          });
+          try {
+            await discardFileByPath(this.stateManager, this.fileWatcher, msg.filePath, () => {
+              this.onStateChanged();
+              void this.onAfterHunkAction?.().catch(err => log(`onAfterHunkAction: ${err}`));
+            });
+          } catch (err) {
+            log(`discardFile failed: ${err}`);
+            void vscode.window.showErrorMessage(`hunkwise: ${err instanceof Error ? err.message : err}`);
+          }
         }
         break;
       case 'acceptHunk':
@@ -261,13 +305,13 @@ export class ReviewPanel implements vscode.WebviewViewProvider {
         }
         break;
       case 'setUseDiffEditor':
-        if (msg.value !== undefined) {
-          this.stateManager.setUseDiffEditor(msg.value as boolean);
+        if (typeof msg.value === 'boolean') {
+          this.stateManager.setUseDiffEditor(msg.value);
         }
         break;
       case 'setShowInlineDecorations':
-        if (msg.value !== undefined) {
-          this.stateManager.setShowInlineDecorations(msg.value as boolean);
+        if (typeof msg.value === 'boolean') {
+          this.stateManager.setShowInlineDecorations(msg.value);
           this.onStateChanged();
         }
         break;

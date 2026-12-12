@@ -1,8 +1,10 @@
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { normalizePath } from './pathNormalize';
+import { isTrackableText } from './trackable';
 
 const execFileAsync = promisify(execFile);
 
@@ -24,62 +26,170 @@ const DEFAULT_SETTINGS: Settings = {
   showInlineDecorations: true,
 };
 
+/** Upper bound for reading a baseline back from git. Capture is capped lower (see trackable.ts). */
+const MAX_BUFFER = 64 * 1024 * 1024;
+
 /**
- * Manages all hunkwise persistent state via:
- *   .vscode/hunkwise/settings.json  — enabled flag + ignorePatterns
- *   .vscode/hunkwise/git/           — private git repo storing baselines
+ * Config overrides passed with `-c` on every git invocation. Command-line config beats every
+ * config file, so neither the user's global/system config nor a tampered repo-local config can
+ * enable hooks, fsmonitor, filters, signing, auto-gc or network transports.
+ */
+const HARDENING_ARGS: readonly string[] = [
+  '-c', `core.hooksPath=${os.devNull}`,
+  '-c', 'core.fsmonitor=false',
+  '-c', 'core.untrackedCache=false',
+  '-c', `core.attributesFile=${os.devNull}`,
+  '-c', `core.excludesFile=${os.devNull}`,
+  '-c', 'core.quotepath=false',
+  '-c', 'core.logAllRefUpdates=false',
+  '-c', 'commit.gpgSign=false',
+  '-c', 'gc.auto=0',
+  '-c', 'maintenance.auto=false',
+  '-c', 'protocol.allow=never',
+  '-c', 'credential.helper=',
+];
+
+/** Environment variables copied from the extension host; everything else is dropped. */
+const PASSTHROUGH_ENV = ['PATH', 'Path', 'SystemRoot', 'SYSTEMROOT', 'TEMP', 'TMP', 'TMPDIR', 'LANG'];
+
+/**
+ * Stores per-file baselines in a private git object store.
  *
- * The git repo uses the workspace root as its work tree but keeps all git
- * metadata inside the hunkwise directory, so it never touches the project's
- * own .git and works even when the project has no git at all.
+ * Hardened layout (differs from upstream hunkwise <= 0.0.29):
+ *   <storageDir>/settings.json  — user preferences
+ *   <storageDir>/git/           — GIT_DIR: object store + index (the index is the source of truth)
+ *   <storageDir>/worktree/      — GIT_WORK_TREE: always empty
  *
- *   GIT_DIR       = <hunkwiseDir>/git
- *   GIT_WORK_TREE = <workspaceRoot>
+ * <storageDir> is the extension's per-workspace storage (context.storageUri), which lives outside
+ * the workspace. Nothing is ever read from or written to the workspace's .vscode directory, so a
+ * repository or an agent with workspace write access cannot plant git config or hooks here.
  *
- * Each tracked file has exactly one entry in the single HEAD commit.
- * Every mutation (snapshot / remove) rewrites that commit via --amend so
- * the repo always has at most one commit and stays compact.
+ * Baselines are kept only in the index: no commits (so no hooks, no signing), no refs and no
+ * reflog. prune() deletes blobs that are no longer referenced, so superseded baselines are not
+ * recoverable from the store.
  */
 export class HunkwiseGit {
-  private hunkwiseDir: string;
+  private storageDir: string;
   private gitDir: string;
-  private workTree: string;
+  private emptyWorkTree: string;
+  private workspaceRoot: string;
   private gitInitialized = false;
   private destroyed = false;
   private initPromise: Promise<void> | undefined;
   private log: (message: string) => void;
 
-  constructor(hunkwiseDir: string, workspaceRoot: string, logger?: (message: string) => void) {
-    this.hunkwiseDir = hunkwiseDir;
-    this.gitDir = path.join(hunkwiseDir, 'git');
-    this.workTree = workspaceRoot;
+  constructor(storageDir: string, workspaceRoot: string, logger?: (message: string) => void) {
+    this.storageDir = storageDir;
+    this.gitDir = path.join(storageDir, 'git');
+    this.emptyWorkTree = path.join(storageDir, 'worktree');
+    this.workspaceRoot = workspaceRoot;
     this.log = logger ?? ((msg: string) => console.warn(`[hunkwise] ${msg}`));
   }
 
   // ── env / low-level git ───────────────────────────────────────────────────
 
   private get env(): NodeJS.ProcessEnv {
+    const env: NodeJS.ProcessEnv = {};
+    for (const key of PASSTHROUGH_ENV) {
+      const value = process.env[key];
+      if (value !== undefined) env[key] = value;
+    }
     return {
-      ...process.env,
+      ...env,
+      HOME: this.storageDir,
       GIT_DIR: this.gitDir,
-      GIT_WORK_TREE: this.workTree,
+      GIT_WORK_TREE: this.emptyWorkTree,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: os.devNull,
+      GIT_ATTR_NOSYSTEM: '1',
+      GIT_LITERAL_PATHSPECS: '1',
       GIT_TERMINAL_PROMPT: '0',
     };
   }
 
   private async git(args: string[]): Promise<string> {
-    const { stdout } = await execFileAsync('git', ['-c', 'core.quotepath=false', ...args], {
-      cwd: this.workTree,
-      env: this.env,
-      maxBuffer: 10 * 1024 * 1024, // 10 MB — default 1 MB is too small for large files
+    const run = async () => {
+      const { stdout } = await execFileAsync('git', [...HARDENING_ARGS, ...args], {
+        cwd: this.emptyWorkTree,
+        env: this.env,
+        maxBuffer: MAX_BUFFER,
+      });
+      return stdout;
+    };
+    try {
+      return await run();
+    } catch (err) {
+      // A git process killed mid-write (crash, forced quit) leaves index.lock behind and every
+      // later write fails. Remove a lock that is clearly stale and retry once.
+      if (this.removeStaleIndexLock(err)) return run();
+      throw err;
+    }
+  }
+
+  private removeStaleIndexLock(err: unknown): boolean {
+    if (!/index\.lock/.test(String((err as { stderr?: string })?.stderr ?? err))) return false;
+    const lock = path.join(this.gitDir, 'index.lock');
+    try {
+      const age = Date.now() - fs.statSync(lock).mtimeMs;
+      if (age < 30_000) return false;
+      fs.unlinkSync(lock);
+      this.log(`removed stale index.lock (${Math.round(age / 1000)}s old)`);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private hashObject(content: string): Promise<string> {
+    return new Promise<string>((resolve, reject) => {
+      const child = execFile(
+        'git',
+        [...HARDENING_ARGS, 'hash-object', '-w', '--no-filters', '--stdin'],
+        { cwd: this.emptyWorkTree, env: this.env },
+        (err, stdout) => (err ? reject(err) : resolve(stdout.trim()))
+      );
+      child.stdin!.end(content, 'utf-8');
     });
-    return stdout;
+  }
+
+  /**
+   * Workspace-relative, '/'-separated path for the index. Refuses paths outside the workspace so
+   * nothing outside it can ever be recorded.
+   */
+  private toRel(filePath: string): string {
+    const rel = normalizePath(path.relative(this.workspaceRoot, filePath)).split(path.sep).join('/');
+    if (!rel || rel === '.' || rel === '..' || rel.startsWith('../') || path.isAbsolute(rel)) {
+      throw new Error(`path is outside the workspace: ${filePath}`);
+    }
+    return rel;
+  }
+
+  /**
+   * Refuse to store content for a path that is a symlink, or whose real location is outside the
+   * workspace (e.g. under a symlinked directory). Content read through such a path may be a file
+   * the user never meant hunkwise to copy, such as a key (audit L-6). Paths that do not exist
+   * (deleted files, tests) are allowed: there is nothing to follow.
+   */
+  private assertStorable(filePath: string): void {
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(filePath);
+    } catch {
+      return;
+    }
+    if (st.isSymbolicLink()) throw new Error(`refusing to store a symbolic link: ${filePath}`);
+    const real = fs.realpathSync(filePath);
+    const root = fs.realpathSync(this.workspaceRoot);
+    const rel = path.relative(root, real);
+    if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+      throw new Error(`refusing to store a file that resolves outside the workspace: ${filePath}`);
+    }
   }
 
   // ── settings.json ─────────────────────────────────────────────────────────
 
   private get settingsPath(): string {
-    return path.join(this.hunkwiseDir, 'settings.json');
+    return path.join(this.storageDir, 'settings.json');
   }
 
   loadSettings(): Settings {
@@ -87,9 +197,11 @@ export class HunkwiseGit {
       const raw = fs.readFileSync(this.settingsPath, 'utf-8');
       const parsed = JSON.parse(raw) as Partial<Settings>;
       return {
-        ignorePatterns: parsed.ignorePatterns ?? [...DEFAULT_SETTINGS.ignorePatterns],
-        respectGitignore: parsed.respectGitignore ?? DEFAULT_SETTINGS.respectGitignore,
-        clearOnBranchSwitch: parsed.clearOnBranchSwitch ?? DEFAULT_SETTINGS.clearOnBranchSwitch,
+        ignorePatterns: Array.isArray(parsed.ignorePatterns)
+          ? parsed.ignorePatterns.filter((p): p is string => typeof p === 'string')
+          : [...DEFAULT_SETTINGS.ignorePatterns],
+        respectGitignore: typeof parsed.respectGitignore === 'boolean' ? parsed.respectGitignore : DEFAULT_SETTINGS.respectGitignore,
+        clearOnBranchSwitch: typeof parsed.clearOnBranchSwitch === 'boolean' ? parsed.clearOnBranchSwitch : DEFAULT_SETTINGS.clearOnBranchSwitch,
         quoteRotationInterval: (typeof parsed.quoteRotationInterval === 'number' && Number.isFinite(parsed.quoteRotationInterval) && parsed.quoteRotationInterval >= 0)
           ? parsed.quoteRotationInterval
           : DEFAULT_SETTINGS.quoteRotationInterval,
@@ -107,7 +219,7 @@ export class HunkwiseGit {
 
   saveSettings(settings: Settings): void {
     try {
-      fs.mkdirSync(this.hunkwiseDir, { recursive: true });
+      fs.mkdirSync(this.storageDir, { recursive: true });
       fs.writeFileSync(this.settingsPath, JSON.stringify(settings, null, 2), 'utf-8');
     } catch (err) {
       this.log(`saveSettings failed: ${err}`);
@@ -141,63 +253,46 @@ export class HunkwiseGit {
   }
 
   private async doInitGit(): Promise<void> {
-    // Check for a valid git repo: HEAD file must exist. If the directory
-    // exists but HEAD is missing, the repo is corrupted (e.g. interrupted
-    // init). Re-initialize from scratch in that case.
+    fs.mkdirSync(this.emptyWorkTree, { recursive: true });
+    // HEAD must exist for a valid repo. If the directory exists without it the repo is corrupted
+    // (e.g. interrupted init): re-initialize from scratch.
     const headPath = path.join(this.gitDir, 'HEAD');
     if (!fs.existsSync(this.gitDir) || !fs.existsSync(headPath)) {
       if (fs.existsSync(this.gitDir)) {
         this.log('initGit: corrupted git dir detected (HEAD missing), re-initializing');
-        try {
-          fs.rmSync(this.gitDir, { recursive: true, force: true });
-        } catch (err) {
-          this.log(`initGit: failed to remove corrupted git dir: ${err}`);
-          throw err;
-        }
+        fs.rmSync(this.gitDir, { recursive: true, force: true });
       }
       if (this.destroyed) return;
       fs.mkdirSync(this.gitDir, { recursive: true });
-      await this.git(['init']);
+      // --template= : no sample hooks or other template files are copied in.
+      await this.git(['init', '-q', '--template=']);
       if (this.destroyed) return;
-      await this.git(['config', 'user.email', 'hunkwise@localhost']);
-      if (this.destroyed) return;
-      await this.git(['config', 'user.name', 'hunkwise']);
+      // Belt and braces: the same settings HARDENING_ARGS enforces, persisted locally.
+      for (const [key, value] of [
+        ['core.logAllRefUpdates', 'false'],
+        ['core.fsmonitor', 'false'],
+        ['core.hooksPath', os.devNull],
+        ['gc.auto', '0'],
+      ]) {
+        await this.git(['config', key, value]);
+      }
     }
     if (this.destroyed) return;
     this.gitInitialized = true;
   }
 
-  private async hasHead(): Promise<boolean> {
-    try {
-      await this.git(['rev-parse', 'HEAD']);
-      return true;
-    } catch {
-      // Expected when repo has no commits yet
-      return false;
-    }
-  }
-
   // ── snapshot / remove ─────────────────────────────────────────────────────
 
-  /**
-   * Write content into the git index for filePath (no commit).
-   * Use commit() to persist.
-   */
+  /** Store content as the baseline for filePath (written to the index; no commit). */
   async snapshot(filePath: string, content: string): Promise<void> {
     await this.initGit();
-    const rel = normalizePath(path.relative(this.workTree, filePath));
+    const rel = this.toRel(filePath);
+    this.assertStorable(filePath);
+    // Backstop for every caller: binary or oversized content is never stored (audit L-3)
+    if (!isTrackableText(content)) throw new Error(`refusing to store binary or oversized content: ${rel}`);
     try {
-      const hash = await new Promise<string>((resolve, reject) => {
-        const child = execFile(
-          'git',
-          ['hash-object', '-w', '--stdin'],
-          { env: this.env },
-          (err, stdout) => (err ? reject(err) : resolve(stdout.trim()))
-        );
-        child.stdin!.end(content, 'utf-8');
-      });
+      const hash = await this.hashObject(content);
       await this.git(['update-index', '--add', '--cacheinfo', `100644,${hash},${rel}`]);
-      await this.commit();
     } catch (err) {
       this.log(`snapshot failed for ${rel}: ${err}`);
       throw err;
@@ -205,62 +300,48 @@ export class HunkwiseGit {
   }
 
   /**
-   * Rename a file (or all files under a directory) in the git index and commit.
+   * Rename a file (or all files under a directory) in the index.
    * Reuses existing blob hashes — no content re-hashing needed.
    */
   async renameFile(oldFilePath: string, newFilePath: string): Promise<void> {
     await this.initGit();
-    const oldRel = normalizePath(path.relative(this.workTree, oldFilePath));
-    const newRel = normalizePath(path.relative(this.workTree, newFilePath));
+    const oldRel = this.toRel(oldFilePath);
+    const newRel = this.toRel(newFilePath);
     try {
-      // ls-files returns all entries matching the path (a single file or all files under a directory)
-      const lsOut = await this.git(['ls-files', '--stage', '--', oldRel]);
-      const lines = lsOut.trim().split('\n').filter(Boolean);
-      if (lines.length === 0) return; // not tracked — nothing to rename
-
-      // Parse all matching entries
+      // With GIT_LITERAL_PATHSPECS a path matches itself or, for a directory, everything under it.
+      const lsOut = await this.git(['ls-files', '-z', '--stage', '--', oldRel]);
       const entries: { mode: string; hash: string; entryRel: string }[] = [];
-      for (const line of lines) {
-        const m = line.match(/^(\d+) ([0-9a-f]+) \d+\t(.+)$/);
+      for (const record of lsOut.split('\0')) {
+        const m = record.match(/^(\d+) ([0-9a-f]+) \d+\t([\s\S]+)$/);
         if (!m) continue;
         entries.push({ mode: m[1], hash: m[2], entryRel: normalizePath(m[3]) });
       }
-      if (entries.length === 0) return;
+      if (entries.length === 0) return; // not tracked — nothing to rename
 
-      // Remove all old entries
-      const oldPaths = entries.map(e => e.entryRel);
       const CHUNK = 200;
+      const oldPaths = entries.map(e => e.entryRel);
       for (let i = 0; i < oldPaths.length; i += CHUNK) {
         await this.git(['update-index', '--force-remove', '--', ...oldPaths.slice(i, i + CHUNK)]);
       }
-
-      // Add entries with new paths — replace oldRel prefix with newRel
       for (let i = 0; i < entries.length; i += CHUNK) {
         const cacheArgs = entries.slice(i, i + CHUNK).flatMap(({ mode, hash, entryRel }) => {
           const suffix = entryRel === oldRel ? '' : entryRel.slice(oldRel.length);
-          const renamed = newRel + suffix;
-          return ['--add', '--cacheinfo', `${mode},${hash},${renamed}`];
+          return ['--add', '--cacheinfo', `${mode},${hash},${newRel + suffix}`];
         });
         await this.git(['update-index', ...cacheArgs]);
       }
-      await this.commit();
     } catch (err) {
-      this.log(`renameFile failed (${path.relative(this.workTree, oldFilePath)} → ${path.relative(this.workTree, newFilePath)}): ${err}`);
+      this.log(`renameFile failed (${oldRel} → ${newRel}): ${err}`);
       throw err;
     }
   }
 
-  /**
-   * Remove a file's baseline from the git index and commit.
-   */
+  /** Remove a file's baseline from the index. */
   async removeFile(filePath: string): Promise<void> {
     await this.initGit();
-    const rel = normalizePath(path.relative(this.workTree, filePath));
+    const rel = this.toRel(filePath);
     try {
-      const lsOut = await this.git(['ls-files', '--stage', '--', rel]);
-      if (!lsOut.trim()) return; // not tracked — nothing to remove
       await this.git(['update-index', '--force-remove', '--', rel]);
-      await this.commit();
     } catch (err) {
       this.log(`removeFile failed for ${rel}: ${err}`);
       throw err;
@@ -268,110 +349,101 @@ export class HunkwiseGit {
   }
 
   /**
-   * Snapshot multiple files at once — writes all blobs to index then commits once.
-   * Much faster than calling snapshot() per file.
+   * Snapshot multiple files at once: hash all blobs, then stage them in chunks.
+   * Errors are rethrown so callers can surface them (they were silently swallowed upstream).
    */
   async snapshotBatch(files: { filePath: string; content: string }[]): Promise<void> {
     if (files.length === 0) return;
     await this.initGit();
     try {
-      // Hash all blobs in parallel, then stage all at once and commit once
-      const entries = await Promise.all(
-        files.map(({ filePath, content }) =>
-          new Promise<{ rel: string; hash: string }>((resolve, reject) => {
-            const rel = normalizePath(path.relative(this.workTree, filePath));
-            const child = execFile(
-              'git',
-              ['hash-object', '-w', '--stdin'],
-              { env: this.env },
-              (err, stdout) => (err ? reject(err) : resolve({ rel, hash: stdout.trim() }))
-            );
-            child.stdin!.end(content, 'utf-8');
-          })
-        )
-      );
-      // Stage all entries, chunked to avoid OS argument length limits
+      // Symlinks and paths resolving outside the workspace are skipped, not stored
+      const storable = files.filter(({ filePath, content }) => {
+        try { this.assertStorable(filePath); } catch (err) { this.log(String(err)); return false; }
+        if (!isTrackableText(content)) { this.log(`skipping binary or oversized content: ${filePath}`); return false; }
+        return true;
+      });
+      const entries: { rel: string; hash: string }[] = [];
+      const PARALLEL = 16;
+      for (let i = 0; i < storable.length; i += PARALLEL) {
+        entries.push(...await Promise.all(storable.slice(i, i + PARALLEL).map(async ({ filePath, content }) => ({
+          rel: this.toRel(filePath),
+          hash: await this.hashObject(content),
+        }))));
+      }
       const CHUNK = 100;
       for (let i = 0; i < entries.length; i += CHUNK) {
         const cacheArgs = entries.slice(i, i + CHUNK).flatMap(({ rel, hash }) => ['--add', '--cacheinfo', `100644,${hash},${rel}`]);
         await this.git(['update-index', ...cacheArgs]);
       }
-      await this.commit();
     } catch (err) {
       this.log(`snapshotBatch failed (${files.length} files): ${err}`);
+      throw err;
     }
   }
 
-  /**
-   * Remove multiple files from the git index in a single operation and commit once.
-   * Much faster than calling removeFile() per file.
-   */
+  /** Remove multiple files from the index in one pass. Errors are rethrown. */
   async removeFileBatch(filePaths: string[]): Promise<void> {
     if (filePaths.length === 0) return;
     await this.initGit();
     try {
-      const rels = filePaths.map(fp => normalizePath(path.relative(this.workTree, fp)));
-      // Chunk to avoid exceeding OS argument length limits (~250KB on macOS)
+      const rels = filePaths.map(fp => this.toRel(fp));
       const CHUNK = 200;
       for (let i = 0; i < rels.length; i += CHUNK) {
         await this.git(['update-index', '--force-remove', '--', ...rels.slice(i, i + CHUNK)]);
       }
-      await this.commit();
     } catch (err) {
       this.log(`removeFileBatch failed (${filePaths.length} files): ${err}`);
-    }
-  }
-
-  private async commit(): Promise<void> {
-    if (await this.hasHead()) {
-      await this.git(['commit', '--amend', '--no-edit', '--allow-empty']);
-    } else {
-      await this.git(['commit', '-m', 'hunkwise baselines']);
+      throw err;
     }
   }
 
   /**
-   * Return the baseline content for a file from the git index, or undefined if not tracked.
-   * Reads from index (not HEAD) so newly staged files are immediately visible.
+   * Delete every object the index no longer references (superseded or removed baselines).
+   * Must run inside the same serialized queue as writes: a blob that has been hashed but not yet
+   * staged is unreferenced and would be deleted.
    */
+  async prune(): Promise<void> {
+    await this.initGit();
+    await this.git(['prune', '--expire=now']);
+  }
+
+  /** Baseline content for a file, or undefined if it has none. */
   async getBaseline(filePath: string): Promise<string | undefined> {
     await this.initGit();
-    const rel = normalizePath(path.relative(this.workTree, filePath));
+    let rel: string;
+    try { rel = this.toRel(filePath); } catch { return undefined; }
     try {
-      return await this.git(['show', `:${rel}`]);
+      // Explicit stage ":0:" so a file literally named "0:foo" is not parsed as stage 0 of "foo".
+      return await this.git(['cat-file', 'blob', `:0:${rel}`]);
     } catch {
       return undefined;
     }
   }
 
   /**
-   * Return absolute paths of all files currently tracked in HEAD.
+   * Absolute paths of all files that have a baseline. Throws if the index cannot be read, so a
+   * damaged store is never mistaken for "nothing tracked" (which would mark every file as new).
    */
   async listTrackedFiles(): Promise<string[]> {
     await this.initGit();
-    try {
-      const out = await this.git(['ls-tree', 'HEAD', '--name-only', '-r']);
-      return out
-        .split('\n')
-        .map(l => l.trim())
-        .filter(Boolean)
-        .map(rel => normalizePath(path.join(this.workTree, rel)));
-    } catch {
-      return [];
-    }
+    const out = await this.git(['ls-files', '-z']);
+    return out
+      .split('\0')
+      .filter(Boolean)
+      .map(rel => normalizePath(path.join(this.workspaceRoot, rel)));
   }
 
   // ── destroy ───────────────────────────────────────────────────────────────
 
-  /** Remove only the git directory (called on disable). settings.json is preserved. */
+  /** Remove the store (called on disable). settings.json is preserved. */
   destroyGit(): void {
     this.gitInitialized = false;
     this.destroyed = true;
-    if (fs.existsSync(this.gitDir)) {
+    for (const dir of [this.gitDir, this.emptyWorkTree]) {
       try {
-        fs.rmSync(this.gitDir, { recursive: true, force: true });
+        fs.rmSync(dir, { recursive: true, force: true });
       } catch (err) {
-        this.log(`destroyGit failed: ${err}`);
+        this.log(`destroyGit failed for ${dir}: ${err}`);
       }
     }
   }
